@@ -18,24 +18,15 @@ https://www.bilibili.com/video/BV1UfEt63EtE?t=17.6
 
 ## 环境配置
 
-默认真实链路使用 DashScope/Qwen：
+在仓库根目录维护 `.env`。新环境可用模板初始化。后端、Vite 和 Electron 启动时会读取这份配置。前端开发工具需要 Node.js 20.12 或更新版本。
 
 ```powershell
-$env:PROVIDER_MODE="dashscope"
-$env:DASHSCOPE_API_KEY="<your-api-key>"
-$env:DASHSCOPE_ASR_MODEL="qwen3-asr-flash-realtime"
-$env:DASHSCOPE_TEXT_MODEL="qwen-plus"
-$env:DASHSCOPE_TTS_MODEL="cosyvoice-v3-flash"
-$env:DASHSCOPE_TTS_VOICE="longanyang"
+Copy-Item .env.example .env
 ```
 
-如需离线演示，可切换到 fake provider：
+使用真实链路时，在 `.env` 填写 `DASHSCOPE_API_KEY`。离线演示时设置 `PROVIDER_MODE=fake`。`FLOWTRANS_BACKEND_URL` 控制本地后端地址，`VITE_DEV_SERVER_URL` 控制开发页面的 HTTP 地址。已有 `backend/.env` 的环境请把配置迁入根目录 `.env`。改完配置后重启对应进程。
 
-```powershell
-$env:PROVIDER_MODE="fake"
-```
-
-不要把 `DASHSCOPE_API_KEY` 写入代码或提交到仓库。
+`.env` 已被 Git 忽略。Electron 构建只嵌入公开的后端地址。安装后如需更换地址，可在可执行文件旁放置只含 `FLOWTRANS_BACKEND_URL` 的 `.env`。
 
 ## 本地启动
 
@@ -44,7 +35,7 @@ $env:PROVIDER_MODE="fake"
 ```powershell
 cd backend
 conda run -n flowtrans python -m pip install -e ".[dev]"
-conda run -n flowtrans python -m uvicorn app.main:app --reload
+conda run -n flowtrans python -m app
 ```
 
 后端默认地址：
@@ -73,7 +64,7 @@ http://localhost:5173
 
 ### 开发模式
 
-开发模式会连接 Vite dev server，并自动打开开发者工具：
+开发模式会连接 `.env` 中的 Vite 地址。设置 `ELECTRON_OPEN_DEVTOOLS=1` 时会自动打开开发者工具。
 
 ```powershell
 cd frontend
@@ -130,6 +121,18 @@ FlowTrans 0.1.0.exe        # 便携版，双击运行
 - `WS /ws/realtime`：实时音频输入和字幕输出。
 - `POST /api/tts/synthesize`：中文语音合成。
 - `POST /api/meeting-minutes/generate`：AI 会议纪要生成。
+
+## 实时诊断与模型用量
+
+后端将结构化诊断事件输出到控制台。需要保留历史时，在 `.env` 设置日志文件路径。也可以填写已有目录，日志会写入该目录的 `flowtrans.jsonl`。相对路径以仓库根目录为准。文件使用 JSON Lines 格式，每个事件占一行，单个文件达到约 5 MiB 时轮转，保留两份备份。
+
+```dotenv
+TELEMETRY_LOG_PATH=.logs/flowtrans.jsonl
+```
+
+每次录制使用独立的 `session_id`。按该字段可以关联实时字幕、语音识别、翻译、语音播报和会议纪要。`provider_call` 记录操作、模型、耗时和结果。Qwen 有回传用量时记录 token 数，语音识别的提交时长和播报的输入字符数标为估算。账户剩余额度和实际费用以供应商账单为准。
+
+排查字幕延迟时，按会话查看 `asr_transcript_received`、翻译的 `provider_call` 和 `realtime_subtitle_sent`。`realtime_subtitle_sent.duration_ms` 衡量后端 WebSocket 发送调用的耗时，浏览器接收及渲染耗时需要在客户端测量。
 
 ## 前端测试与构建
 

@@ -5,8 +5,10 @@ export type SubtitleEvent = {
   event_id: string;
   session_id: string;
   event_type: SubtitleEventType;
+  utterance_id?: string;
   source_text: string;
   translated_text: string;
+  translation_pending?: boolean;
   replaces_event_id: string | null;
   reason: string | null;
 };
@@ -22,4 +24,6 @@ export type AudioChunkOut = {
 
 export type RealtimeMessage =
   | { type: "subtitle_events"; events: SubtitleEvent[] }
+  | { type: "audio_chunk_accepted"; session_id: string; chunk_index: number }
+  | { type: "session_finished" }
   | { type: "error"; message: string };

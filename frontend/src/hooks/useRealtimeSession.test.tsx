@@ -2,6 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TtsPlaybackQueue } from "../services/ttsPlaybackQueue";
+import type { SubtitleEvent } from "../types/events";
 import { useRealtimeSession } from "./useRealtimeSession";
 
 vi.mock("../services/ttsPlaybackQueue", () => {
@@ -80,6 +81,43 @@ describe("useRealtimeSession", () => {
 
     expect(result.current.connectionStatus).toBe("connected");
     expect(result.current.subtitles[0].translated_text).toBe("Welcome to FlowTrans.");
+    vi.unstubAllGlobals();
+  });
+
+  it("displays translations independently and speaks ready finals in source order", () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const { result } = renderHook(() => useRealtimeSession("ws://test", { ttsEnabled: true }));
+    act(() => result.current.connect());
+    const socket = MockWebSocket.instances[0];
+    const queue = vi.mocked(TtsPlaybackQueue).mock.results[0].value;
+    const final: SubtitleEvent = {
+      event_id: "first",
+      session_id: "meeting",
+      event_type: "final",
+      utterance_id: "first-utterance",
+      source_text: "First sentence",
+      translated_text: "",
+      translation_pending: true,
+      replaces_event_id: null,
+      reason: null,
+    };
+    const receive = (...events: SubtitleEvent[]) => act(() => {
+      socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "subtitle_events", events }) }));
+    });
+    const second = { ...final, event_id: "second", utterance_id: "second-utterance", source_text: "Second sentence" };
+    receive({ ...second, event_type: "partial" }, final);
+    expect(result.current.subtitles.map(({ event_type }) => event_type)).toEqual(["final", "partial"]);
+    receive(second);
+    const revision: SubtitleEvent = {
+      ...final, event_id: "second-translation", event_type: "revision", replaces_event_id: "second",
+      translated_text: "第二句", translation_pending: false,
+    };
+    receive(revision);
+    expect(result.current.subtitles.map(({ translated_text }) => translated_text)).toEqual(["", "第二句"]);
+    expect(queue.enqueue).not.toHaveBeenCalled();
+
+    receive({ ...revision, event_id: "first-translation", replaces_event_id: "first", translated_text: "第一句" });
+    expect(queue.enqueue.mock.calls).toEqual([["first", "第一句", "meeting"], ["second", "第二句", "meeting"]]);
     vi.unstubAllGlobals();
   });
 
@@ -237,8 +275,9 @@ describe("useRealtimeSession", () => {
 
     const queue = vi.mocked(TtsPlaybackQueue).mock.results[0].value;
     expect(queue.enqueue).toHaveBeenCalledOnce();
-    expect(queue.enqueue).toHaveBeenCalledWith("a-final", "Welcome.");
+    expect(queue.enqueue).toHaveBeenCalledWith("a-final", "Welcome.", "a");
 
+    queue.clear.mockClear();
     act(() => result.current.disconnect());
 
     expect(queue.clear).toHaveBeenCalledOnce();
@@ -280,7 +319,62 @@ describe("useRealtimeSession", () => {
     );
 
     const queue = vi.mocked(TtsPlaybackQueue).mock.results[0].value;
-    expect(queue.enqueue).toHaveBeenCalledWith("a-final", "欢迎。");
+    expect(queue.enqueue).toHaveBeenCalledWith("a-final", "欢迎。", "a");
     vi.unstubAllGlobals();
+  });
+
+  it("keeps acknowledgments healthy and ignores messages from a replaced socket", () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const { result } = renderHook(() => useRealtimeSession("ws://test"));
+    act(() => result.current.connect());
+    const first = MockWebSocket.instances[0];
+    const deliver = (message: object) => first.onmessage?.(new MessageEvent("message", { data: JSON.stringify(message) }));
+    act(() => first.onopen?.());
+    act(() => deliver({ type: "audio_chunk_accepted", session_id: "a", chunk_index: 0 }));
+    expect(result.current.connectionStatus).toBe("connected");
+
+    const subtitle = {
+      event_id: "first",
+      session_id: "a",
+      event_type: "final",
+      source_text: "Previous meeting",
+      translated_text: "上一次会议",
+      replaces_event_id: null,
+      reason: null,
+    };
+    act(() => deliver({ type: "subtitle_events", events: [subtitle] }));
+    expect(result.current.subtitles).toEqual([subtitle]);
+    act(() => deliver({ type: "error", message: "Provider unavailable" }));
+    act(() => first.onclose?.());
+    expect(result.current.connectionStatus).toBe("error");
+    expect(result.current.connectionError).toBe("Provider unavailable");
+
+    act(() => result.current.connect());
+    act(() => {
+      deliver({ type: "subtitle_events", events: [subtitle] });
+      first.onclose?.();
+    });
+    expect(result.current.subtitles).toEqual([]);
+    expect(result.current.connectionStatus).toBe("connecting");
+    vi.unstubAllGlobals();
+  });
+
+  it("releases a legacy server that never acknowledges finishing", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      const { result } = renderHook(() => useRealtimeSession("ws://test"));
+      act(() => result.current.connect());
+      await act(async () => {
+        const finished = result.current.finish();
+        await vi.runAllTimersAsync();
+        expect(await finished).toEqual({ completed: false, subtitles: [] });
+      });
+      expect(result.current.connectionStatus).toBe("error");
+      expect(result.current.connectionError).toContain("末尾字幕可能不完整");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

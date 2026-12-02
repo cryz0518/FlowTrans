@@ -11,6 +11,7 @@ router = APIRouter(prefix="/api/tts")
 
 class TtsSynthesizeRequest(BaseModel):
     text: str = Field(min_length=1)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("text")
     @classmethod
@@ -24,6 +25,9 @@ class TtsSynthesizeRequest(BaseModel):
 def synthesize_tts(request: TtsSynthesizeRequest) -> Response:
     try:
         provider = create_provider(get_settings())
+        set_session_id = getattr(provider, "set_session_id", None)
+        if request.session_id is not None and callable(set_session_id):
+            set_session_id(request.session_id)
         synthesize_speech = getattr(provider, "synthesize_speech")
         result = synthesize_speech(request.text)
     except AttributeError as exc:

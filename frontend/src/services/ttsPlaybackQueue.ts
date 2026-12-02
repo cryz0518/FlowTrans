@@ -8,13 +8,13 @@ type TtsPlaybackQueueItem = {
 };
 
 type TtsPlaybackQueueOptions = {
-  synthesizeTts?: (text: string) => Promise<TtsAudioResult>;
+  synthesizeTts?: typeof defaultSynthesizeTts;
   playAudio?: (audio: Blob) => Promise<void>;
   onPlaybackActiveChange?: (active: boolean) => void;
 };
 
 export class TtsPlaybackQueue {
-  private readonly synthesizeTts: (text: string) => Promise<TtsAudioResult>;
+  private readonly synthesizeTts: typeof defaultSynthesizeTts;
   private readonly playAudio: (audio: Blob) => Promise<void>;
   private readonly onPlaybackActiveChange?: (active: boolean) => void;
   private readonly queuedEventIds = new Set<string>();
@@ -27,13 +27,14 @@ export class TtsPlaybackQueue {
     this.onPlaybackActiveChange = options.onPlaybackActiveChange;
   }
 
-  enqueue(eventId: string, text: string) {
+  enqueue(eventId: string, text: string, sessionId?: string) {
     if (!text.trim() || this.queuedEventIds.has(eventId)) {
       return;
     }
 
     this.queuedEventIds.add(eventId);
-    this.queue.push({ eventId, text, audio: this.synthesizeTts(text) });
+    const audio = sessionId ? this.synthesizeTts(text, { sessionId }) : this.synthesizeTts(text);
+    this.queue.push({ eventId, text, audio });
     this.processing ??= this.processQueue();
   }
 
@@ -47,7 +48,6 @@ export class TtsPlaybackQueue {
   }
 
   private async processQueue() {
-    this.onPlaybackActiveChange?.(true);
     try {
       while (this.queue.length > 0) {
         const item = this.queue.shift();
@@ -57,14 +57,18 @@ export class TtsPlaybackQueue {
 
         try {
           const result = await item.audio;
-          await this.playAudio(result.audio);
+          this.onPlaybackActiveChange?.(true);
+          try {
+            await this.playAudio(result.audio);
+          } finally {
+            this.onPlaybackActiveChange?.(false);
+          }
         } catch (error) {
           console.warn("TTS playback skipped", error);
           continue;
         }
       }
     } finally {
-      this.onPlaybackActiveChange?.(false);
       this.processing = null;
     }
   }

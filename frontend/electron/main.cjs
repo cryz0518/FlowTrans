@@ -1,8 +1,7 @@
 const { BrowserWindow, app, desktopCapturer, ipcMain, session } = require("electron");
 const path = require("node:path");
-
-const isDev = process.env.VITE_DEV_SERVER_URL !== undefined;
-const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? "http://127.0.0.1:5173";
+const { pathToFileURL } = require("node:url");
+const { backendUrl, isDev, devServerUrl, openDevTools } = require("./backendConfig.cjs");
 
 let mainWindow = null;
 let floatingWindow = null;
@@ -11,14 +10,14 @@ function appUrl() {
   if (isDev) {
     return devServerUrl;
   }
-  return new URL(`file://${path.join(__dirname, "../dist/index.html")}`).toString();
+  return pathToFileURL(path.join(__dirname, "../dist/index.html")).href;
 }
 
 function floatingWindowUrl() {
   if (isDev) {
     return new URL("/floating.html", devServerUrl).toString();
   }
-  return new URL(`file://${path.join(__dirname, "../dist/floating.html")}`).toString();
+  return pathToFileURL(path.join(__dirname, "../dist/floating.html")).href;
 }
 
 function createMainWindow() {
@@ -31,6 +30,7 @@ function createMainWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      additionalArguments: [`--flowtrans-backend-url=${backendUrl}`],
     },
   });
 
@@ -38,7 +38,7 @@ function createMainWindow() {
   const url = appUrl();
   console.log(`[main] loading ${url}`);
   mainWindow.loadURL(url);
-  if (process.env.ELECTRON_OPEN_DEVTOOLS === "1") {
+  if (openDevTools) {
     mainWindow.webContents.openDevTools({ mode: "detach" });
   }
   mainWindow.on("closed", () => {
@@ -114,6 +114,39 @@ function configureFloatingWindowIpc() {
   });
 }
 
+async function postBackend(event, endpoint, body) {
+  const frame = event.senderFrame;
+  if (isDev || !frame || event.sender !== mainWindow?.webContents ||
+      frame !== event.sender.mainFrame || frame.url !== appUrl()) {
+    throw new Error("Untrusted sender for backend request");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("Invalid backend request body");
+  }
+  const response = await fetch(new URL(endpoint, backendUrl), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    redirect: "error",
+  });
+  const headers = {};
+  for (const name of ["content-type", "x-audio-format", "x-sample-rate"]) {
+    const value = response.headers.get(name);
+    if (value !== null) headers[name] = value;
+  }
+  return {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+    body: await response.arrayBuffer(),
+  };
+}
+
+function configureBackendIpc() {
+  ipcMain.handle("backend:tts", (event, body) => postBackend(event, "/api/tts/synthesize", body));
+  ipcMain.handle("backend:meeting-minutes", (event, body) => postBackend(event, "/api/meeting-minutes/generate", body));
+}
+
 function attachWindowDiagnostics(window) {
   window.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl) => {
     console.error(`[main] failed to load ${validatedUrl}: ${errorCode} ${errorDescription}`);
@@ -131,6 +164,7 @@ function attachWindowDiagnostics(window) {
 app.whenReady().then(() => {
   configureMediaPermissions();
   configureFloatingWindowIpc();
+  configureBackendIpc();
   createMainWindow();
 
   app.on("activate", () => {
@@ -173,6 +207,7 @@ app.on("window-all-closed", () => {
 module.exports = {
   appUrl,
   closeFloatingWindow,
+  configureBackendIpc,
   configureMediaPermissions,
   configureFloatingWindowIpc,
   createMainWindow,

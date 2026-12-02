@@ -67,6 +67,9 @@ class FakeAsrSession:
     async def receive_transcript(self) -> AsrTranscript | None:
         return self._next_transcript()
 
+    async def finish(self) -> None:
+        return
+
     async def close(self) -> None:
         self.closed = True
 
@@ -341,6 +344,26 @@ async def test_dashscope_provider_receives_final_transcript_translation_with_sta
 
 
 @pytest.mark.asyncio
+async def test_dashscope_provider_skips_partial_translation_during_finish() -> None:
+    http_client = FakeHttpClient(FakeResponse(200, {"output": {"text": "translated"}}))
+    provider = DashScopeProvider(
+        api_key="test-key",
+        http_client=http_client,
+        asr_session=FakeAsrSession([
+            AsrTranscript(text="Welcome to", is_final=False),
+            AsrTranscript(text="Welcome to FlowTrans.", is_final=True),
+        ]),
+    )
+
+    await provider.finish_audio()
+
+    assert await provider.receive_transcript_translation() is None
+    final = await provider.receive_transcript_translation()
+    assert final is not None and final.is_final
+    assert len(http_client.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_dashscope_provider_returns_none_for_empty_asr_transcript() -> None:
     provider = DashScopeProvider(
         api_key="test-key",
@@ -403,7 +426,9 @@ async def test_dashscope_provider_uses_stable_model_for_final_transcript() -> No
     assert http_client.requests[0]["json"]["model"] == "qwen-plus"
 
 
-def test_dashscope_provider_synthesizes_speech_with_cosyvoice() -> None:
+def test_dashscope_provider_synthesizes_speech_with_cosyvoice(monkeypatch) -> None:
+    events: list[dict] = []
+    monkeypatch.setattr("app.providers.dashscope_provider.record_event", lambda name, **fields: events.append(fields))
     tts_synthesizer = FakeTtsSynthesizer(b"audio-bytes")
     provider = DashScopeProvider(
         api_key="test-key",
@@ -431,6 +456,9 @@ def test_dashscope_provider_synthesizes_speech_with_cosyvoice() -> None:
             "text": "欢迎使用 FlowTrans。",
         }
     ]
+    assert events[0]["operation"] == "tts"
+    assert events[0]["usage"] == {"input_characters": len("欢迎使用 FlowTrans。")}
+    assert events[0]["usage_source"] == "estimate"
 
 
 def test_dashscope_provider_includes_tts_response_error_detail() -> None:
@@ -467,14 +495,21 @@ def test_dashscope_provider_rejects_empty_tts_text() -> None:
         provider.synthesize_speech(" ")
 
 
-def test_dashscope_provider_generates_meeting_minutes_with_qwen() -> None:
+def test_dashscope_provider_generates_meeting_minutes_with_qwen(monkeypatch) -> None:
+    events: list[dict] = []
+    monkeypatch.setattr("app.providers.dashscope_provider.record_event", lambda name, **fields: events.append(fields))
     http_client = FakeHttpClient(
         FakeResponse(
             200,
-            {"output": {"text": "# 会议纪要\n\n## 要点摘要\n- 已确认下一步计划"}},
+            {
+                "output": {"text": "# 会议纪要\n\n## 要点摘要\n- 已确认下一步计划"},
+                "id": "chatcmpl-example",
+                "usage": {"prompt_tokens": 42, "completion_tokens": 17, "total_tokens": 59},
+            },
         )
     )
     provider = DashScopeProvider(api_key="test-key", http_client=http_client)
+    provider.set_session_id("local-session")
 
     markdown = provider.generate_meeting_minutes(
         [
@@ -492,6 +527,15 @@ def test_dashscope_provider_generates_meeting_minutes_with_qwen() -> None:
     assert "请基于以下实时同传字幕生成中文会议纪要" in prompt
     assert "英文：We confirmed the next plan." in prompt
     assert "中文：我们确认了下一步计划。" in prompt
+    event, = events
+    assert event["session_id"] == "local-session"
+    assert event["provider_request_id"] == "chatcmpl-example"
+    assert event["operation"] == "meeting_minutes"
+    assert event["outcome"] == "ok"
+    assert event["duration_ms"] >= 0
+    assert event["usage"] == {"input_tokens": 42, "output_tokens": 17, "total_tokens": 59}
+    assert event["usage_source"] == "provider"
+    assert "We confirmed the next plan." not in str(event)
 
 
 def test_dashscope_provider_rejects_empty_meeting_minutes_input() -> None:
@@ -518,9 +562,16 @@ async def test_dashscope_provider_closes_asr_session() -> None:
     assert asr_session.closed is True
 
 
-def test_dashscope_provider_wraps_http_failures() -> None:
+def test_dashscope_provider_wraps_http_failures(monkeypatch) -> None:
+    events: list[dict] = []
+    monkeypatch.setattr("app.providers.dashscope_provider.record_event", lambda name, **fields: events.append(fields))
     http_client = FakeHttpClient(FakeResponse(500, {"message": "server error"}))
     provider = DashScopeProvider(api_key="test-key", http_client=http_client)
 
     with pytest.raises(ProviderRuntimeError, match="DashScope text model request failed"):
-        provider._call_qwen("Translate this text.")
+        provider._call_qwen("Translate this text.", operation="translation_final")
+
+    event, = events
+    assert event["outcome"] == "error"
+    assert event["status_code"] == 500
+    assert event["usage"] is None

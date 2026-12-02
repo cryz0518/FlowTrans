@@ -12,7 +12,7 @@ export function toFloatingSubtitleSnapshot(subtitles: SubtitleEvent[]): Floating
       eventId: latest.event_id,
       displayKey: getFloatingSubtitleDisplayKey(latest),
       sourceText: latest.source_text,
-      translatedText: latest.translated_text,
+      translatedText: latest.translated_text || (latest.translation_pending === false ? "翻译失败" : ""),
     },
   };
 }

@@ -125,6 +125,27 @@ describe("useAudioCapture", () => {
     vi.unstubAllGlobals();
   });
 
+  it("stops a stream granted after capture was cancelled", async () => {
+    const { trackStop } = installAudioMocks();
+    let grantCapture!: (stream: Partial<MediaStream>) => void;
+    const permission = new Promise<Partial<MediaStream>>((resolve) => {
+      grantCapture = resolve;
+    });
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockReturnValue(permission as Promise<MediaStream>);
+    const { result } = renderHook(() => useAudioCapture());
+
+    await act(async () => {
+      const starting = result.current.start("microphone", vi.fn());
+      result.current.stop();
+      grantCapture({ getTracks: () => [{ stop: trackStop } as unknown as MediaStreamTrack] });
+      expect(await starting).toBe(false);
+    });
+
+    expect(trackStop).toHaveBeenCalledOnce();
+    expect(result.current.captureStatus).toBe("idle");
+    vi.unstubAllGlobals();
+  });
+
   it("stores capture error details when media permission fails", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.stubGlobal("navigator", {

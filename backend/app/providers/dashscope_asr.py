@@ -3,13 +3,18 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Awaitable, Callable, Protocol
+from uuid import uuid4
 
 import websockets
+
+from app.core.telemetry import elapsed_ms, record_event
 
 logger = logging.getLogger(__name__)
 TRANSCRIPT_RECEIVE_ATTEMPTS = 3
 TRANSCRIPT_RECEIVE_TIMEOUT_SECONDS = 0.12
+PCM_BYTES_PER_MILLISECOND = 32  # 16 kHz mono PCM16
 
 
 class JsonWebSocket(Protocol):
@@ -29,6 +34,7 @@ class DashScopeAsrSessionError(RuntimeError):
 class AsrTranscript:
     text: str
     is_final: bool
+    item_id: str | None = None
 
 
 class _WebsocketsJsonAdapter:
@@ -64,11 +70,22 @@ class DashScopeAsrSession:
         self._endpoint = endpoint
         self._connect = connect
         self._websocket: JsonWebSocket | None = None
-        self._last_partial = ""
+        self._last_partial: AsrTranscript | None = None
+        self.session_id: str | None = None
+        self.finished = False
+        self._started: float | None = None
+        self._submitted_bytes = 0
+        self._provider_session_id: str | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._websocket is not None
 
     async def connect(self) -> None:
         if self._websocket is not None:
             return
+        self._started = perf_counter()
+        self.finished = False
         try:
             self._websocket = await self._connect(
                 f"{self._endpoint}?model={self._model}",
@@ -94,7 +111,7 @@ class DashScopeAsrSession:
                 }
             )
         except Exception as exc:
-            self._websocket = None
+            await self.close(error_type=type(exc).__name__)
             raise DashScopeAsrSessionError("ASR realtime connection failed") from exc
 
     async def send_audio(self, audio: bytes, mime_type: str) -> AsrTranscript | None:
@@ -104,25 +121,33 @@ class DashScopeAsrSession:
     async def append_audio(self, audio: bytes, mime_type: str) -> None:
         await self.connect()
         assert self._websocket is not None
-        logger.info("Sending ASR audio chunk: bytes=%s mime_type=%s", len(audio), mime_type)
         try:
             await self._send_audio_append(audio)
-        except DashScopeAsrSessionError:
-            raise
         except Exception as exc:
             logger.warning("ASR audio append failed; reconnecting and retrying once")
-            await self._reset_connection()
+            await self.close(error_type=type(exc).__name__)
             try:
                 await self.connect()
                 await self._send_audio_append(audio)
             except Exception as retry_exc:
-                await self._reset_connection()
+                await self.close(error_type=type(retry_exc).__name__)
                 raise DashScopeAsrSessionError("ASR realtime connection lost while sending audio") from retry_exc
+        self._submitted_bytes += len(audio)
+
+    async def finish(self) -> None:
+        websocket = self._websocket
+        if websocket is None:
+            self.finished = True
+            return
+        try:
+            await websocket.send_json({"type": "session.finish", "event_id": f"event_{uuid4().hex}"})
+        except Exception as exc:
+            await self.close(error_type=type(exc).__name__)
+            raise DashScopeAsrSessionError("ASR realtime finish failed") from exc
 
     async def receive_transcript(self) -> AsrTranscript | None:
         websocket = self._websocket
-        if websocket is None:
-            logger.info("ASR receive skipped because connection is closed")
+        if websocket is None or self.finished:
             return None
         for _ in range(TRANSCRIPT_RECEIVE_ATTEMPTS):
             try:
@@ -131,27 +156,70 @@ class DashScopeAsrSession:
                     timeout=TRANSCRIPT_RECEIVE_TIMEOUT_SECONDS,
                 )
             except TimeoutError:
-                logger.info("ASR receive timed out before transcript event")
                 return None
-            logger.info("ASR event received: type=%s payload=%s", event.get("type"), event)
+            except Exception as exc:
+                if websocket is not self._websocket:
+                    return None
+                await self.close(error_type=type(exc).__name__)
+                raise DashScopeAsrSessionError("ASR realtime receive failed") from exc
+            if websocket is not self._websocket:
+                return None
+            event_type = event.get("type")
+            if event_type == "session.finished":
+                self.finished = True
+                return None
+            if event_type in {"session.created", "session.updated"}:
+                session = event.get("session")
+                if isinstance(session, dict) and isinstance(session.get("id"), str):
+                    self._provider_session_id = session["id"]
+            if event_type == "error":
+                await self.close(error_type="ASRUpstreamError")
+                raise DashScopeAsrSessionError("ASR realtime service returned an error")
+            if event_type == "conversation.item.input_audio_transcription.failed":
+                record_event(
+                    "asr_transcript_failed",
+                    session_id=self.session_id,
+                    provider_session_id=self._provider_session_id,
+                    error_type="ASRTranscriptionFailed",
+                )
+                continue
             transcript = self._parse_event(event)
             if transcript is not None:
-                logger.info("ASR transcript parsed: is_final=%s text=%s", transcript.is_final, transcript.text)
+                record_event(
+                    "asr_transcript_received",
+                    session_id=self.session_id,
+                    provider_session_id=self._provider_session_id,
+                    is_final=transcript.is_final,
+                )
                 return transcript
-        logger.info("ASR transcript not found after reading events")
         return None
 
-    async def close(self) -> None:
+    async def close(self, *, error_type: str | None = None) -> None:
         websocket = self._websocket
         self._websocket = None
+        started = self._started
+        self._started = None
+        if started is not None:
+            record_event(
+                "provider_call",
+                session_id=self.session_id,
+                operation="asr",
+                model=self._model,
+                duration_ms=elapsed_ms(started),
+                outcome="ok" if self.finished and error_type is None else "error",
+                error_type=error_type or (None if self.finished else "ASRSessionIncomplete"),
+                provider_session_id=self._provider_session_id,
+                usage={"submitted_audio_ms": self._submitted_bytes / PCM_BYTES_PER_MILLISECOND},
+                usage_source="estimate",
+            )
+        self._submitted_bytes = 0
+        self._provider_session_id = None
+        self._last_partial = None
         if websocket is not None:
             try:
                 await websocket.close()
             except Exception:
                 return
-
-    async def _reset_connection(self) -> None:
-        await self.close()
 
     async def _send_audio_append(self, audio: bytes) -> None:
         assert self._websocket is not None
@@ -164,28 +232,28 @@ class DashScopeAsrSession:
 
     def _parse_event(self, event: dict) -> AsrTranscript | None:
         event_type = event.get("type")
-        if event_type == "conversation.item.input_audio_transcription.text":
+        is_final = event_type in (
+            "conversation.item.input_audio_transcription.completed",
+            "response.audio_transcript.done",
+        )
+        if is_final:
+            text = str(event.get("transcript") or "").strip()
+        elif event_type == "conversation.item.input_audio_transcription.text":
             text = f"{event.get('text') or ''}{event.get('stash') or ''}".strip()
-            if not text or text == self._last_partial:
-                return None
-            self._last_partial = text
-            return AsrTranscript(text=text, is_final=False)
-        if event_type == "conversation.item.input_audio_transcription.completed":
-            text = str(event.get("transcript") or "").strip()
-            if not text:
-                return None
-            self._last_partial = ""
-            return AsrTranscript(text=text, is_final=True)
-        if event_type == "response.audio_transcript.delta":
+        elif event_type == "response.audio_transcript.delta":
             text = str(event.get("delta") or "").strip()
-            if not text or text == self._last_partial:
-                return None
-            self._last_partial = text
-            return AsrTranscript(text=text, is_final=False)
-        if event_type == "response.audio_transcript.done":
-            text = str(event.get("transcript") or "").strip()
-            if not text:
-                return None
-            self._last_partial = ""
-            return AsrTranscript(text=text, is_final=True)
-        return None
+        else:
+            return None
+        if not text:
+            return None
+
+        item_id = event.get("item_id")
+        transcript = AsrTranscript(text, is_final, item_id if isinstance(item_id, str) else None)
+        if is_final:
+            if self._last_partial is not None and self._last_partial.item_id == transcript.item_id:
+                self._last_partial = None
+        elif transcript == self._last_partial:
+            return None
+        else:
+            self._last_partial = transcript
+        return transcript

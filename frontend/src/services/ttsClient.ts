@@ -1,3 +1,5 @@
+import { postBackend } from "./backendPost";
+
 export type TtsAudioResult = {
   audio: Blob;
   mimeType: string;
@@ -7,6 +9,7 @@ export type TtsAudioResult = {
 
 type SynthesizeTtsOptions = {
   apiBaseUrl?: string;
+  sessionId?: string;
 };
 
 export async function synthesizeTts(
@@ -17,14 +20,12 @@ export async function synthesizeTts(
     throw new Error("TTS text must not be empty");
   }
 
-  const endpoint = buildTtsEndpoint(options.apiBaseUrl);
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ text }),
-  });
+  const response = await postBackend(
+    "/api/tts/synthesize",
+    { text, session_id: options.sessionId },
+    options.apiBaseUrl,
+    window.flowtransBackend?.synthesizeTts,
+  );
 
   if (!response.ok) {
     throw new Error(`TTS synthesis failed: ${await readErrorMessage(response)}`);
@@ -38,18 +39,6 @@ export async function synthesizeTts(
     format: response.headers.get("X-Audio-Format"),
     sampleRate: parseSampleRate(response.headers.get("X-Sample-Rate")),
   };
-}
-
-function buildTtsEndpoint(apiBaseUrl?: string): string {
-  const baseUrl = (apiBaseUrl ?? defaultApiBaseUrl()).replace(/\/$/, "");
-  return `${baseUrl}/api/tts/synthesize`;
-}
-
-function defaultApiBaseUrl(): string {
-  if (globalThis.location?.protocol === "file:") {
-    return "http://127.0.0.1:8000";
-  }
-  return "";
 }
 
 function parseSampleRate(value: string | null): number | null {

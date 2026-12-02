@@ -1,7 +1,9 @@
 import type { SubtitleEvent } from "../types/events";
+import { postBackend } from "./backendPost";
 
 type GenerateMeetingMinutesOptions = {
   apiBaseUrl?: string;
+  sessionId?: string;
 };
 
 export async function generateMeetingMinutes(
@@ -15,20 +17,20 @@ export async function generateMeetingMinutes(
     throw new Error("Meeting minutes require at least one final subtitle");
   }
 
-  const response = await fetch(buildMeetingMinutesEndpoint(options.apiBaseUrl), {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
+  const response = await postBackend(
+    "/api/meeting-minutes/generate",
+    {
+      session_id: options.sessionId,
       subtitles: finalSubtitles.map((item) => ({
         event_id: item.event_id,
         event_type: item.event_type,
         source_text: item.source_text,
         translated_text: item.translated_text,
       })),
-    }),
-  });
+    },
+    options.apiBaseUrl,
+    window.flowtransBackend?.generateMeetingMinutes,
+  );
 
   if (!response.ok) {
     throw new Error(`Meeting minutes generation failed: ${await readErrorMessage(response)}`);
@@ -39,18 +41,6 @@ export async function generateMeetingMinutes(
     throw new Error("Meeting minutes generation failed: response is invalid");
   }
   return payload.markdown;
-}
-
-function buildMeetingMinutesEndpoint(apiBaseUrl?: string): string {
-  const baseUrl = (apiBaseUrl ?? defaultApiBaseUrl()).replace(/\/$/, "");
-  return `${baseUrl}/api/meeting-minutes/generate`;
-}
-
-function defaultApiBaseUrl(): string {
-  if (globalThis.location?.protocol === "file:") {
-    return "http://127.0.0.1:8000";
-  }
-  return "";
 }
 
 async function readErrorMessage(response: Response): Promise<string> {

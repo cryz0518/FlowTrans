@@ -19,6 +19,7 @@ class MeetingMinutesSubtitle(BaseModel):
 
 class MeetingMinutesGenerateRequest(BaseModel):
     subtitles: list[MeetingMinutesSubtitle] = Field(min_length=1)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def must_include_final_translated_subtitle(self) -> "MeetingMinutesGenerateRequest":
@@ -48,6 +49,9 @@ def generate_meeting_minutes(request: MeetingMinutesGenerateRequest) -> MeetingM
 
     try:
         provider = create_provider(get_settings())
+        set_session_id = getattr(provider, "set_session_id", None)
+        if request.session_id is not None and callable(set_session_id):
+            set_session_id(request.session_id)
         generate = getattr(provider, "generate_meeting_minutes")
         markdown = generate(final_subtitles)
     except AttributeError as exc:

@@ -1,10 +1,12 @@
 import asyncio
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any
 
 import httpx
 
-from app.providers.dashscope_asr import DashScopeAsrSession
+from app.core.telemetry import elapsed_ms, record_event
+from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSession
 
 PARTIAL_TRANSLATION_MIN_TEXT_GROWTH = 12
 PARTIAL_TRANSLATION_MIN_CHARS = 6
@@ -95,6 +97,8 @@ class DashScopeProvider:
         http_client: Any | None = None,
         asr_session: DashScopeAsrSession | None = None,
         tts_synthesizer: Any | None = None,
+        *,
+        text_endpoint: str = _endpoint,
     ) -> None:
         if not api_key:
             raise MissingDashScopeApiKey("DASHSCOPE_API_KEY is required when provider_mode is dashscope")
@@ -103,7 +107,7 @@ class DashScopeProvider:
         self._asr_model = asr_model
         self._realtime_text_model = realtime_text_model
         self._text_model = text_model
-        self._next_text_model = text_model
+        self._text_endpoint = text_endpoint
         self._tts_endpoint = tts_endpoint
         self._tts_model = tts_model
         self._tts_voice = tts_voice
@@ -113,11 +117,30 @@ class DashScopeProvider:
         self._tts_synthesizer = tts_synthesizer or DashScopeTtsSynthesizer()
         self._last_partial_source = ""
         self._last_partial_translation = ""
+        self._session_id: str | None = None
+        self._finishing = False
         self._asr_session = asr_session or DashScopeAsrSession(
             api_key=api_key,
             model=asr_model,
             endpoint=asr_endpoint,
         )
+
+    def set_session_id(self, session_id: str) -> None:
+        self._session_id = session_id
+        if isinstance(self._asr_session, DashScopeAsrSession):
+            self._asr_session.session_id = session_id
+
+    @property
+    def asr_connected(self) -> bool:
+        return getattr(self._asr_session, "connected", False)
+
+    @property
+    def asr_finished(self) -> bool:
+        return getattr(self._asr_session, "finished", False)
+
+    async def finish_audio(self) -> None:
+        self._finishing = True
+        await self._asr_session.finish()
 
     def model_names(self) -> dict[str, str]:
         return {
@@ -157,9 +180,17 @@ class DashScopeProvider:
     async def append_audio(self, audio: bytes, mime_type: str) -> None:
         await self._asr_session.append_audio(audio, mime_type)
 
+    async def receive_transcript(self) -> AsrTranscript | None:
+        return await self._asr_session.receive_transcript()
+
+    async def translate_transcript(self, transcript: AsrTranscript, *, previous_source: str = "") -> str | None:
+        if not transcript.is_final and (self._finishing or not self._should_translate_partial(transcript.text, previous_source)):
+            return None
+        return await asyncio.to_thread(self._request_speech_translation, transcript.text, is_final=transcript.is_final)
+
     async def receive_transcript_translation(self) -> DashScopeProviderResult | None:
-        transcript = await self._asr_session.receive_transcript()
-        if transcript is None:
+        transcript = await self.receive_transcript()
+        if transcript is None or (self._finishing and not transcript.is_final):
             return None
 
         translated_text = await self._translate_speech_text_async(transcript.text, is_final=transcript.is_final)
@@ -176,13 +207,35 @@ class DashScopeProvider:
         return self._call_qwen(
             "请根据上下文修正第一句中文字幕，只输出修正后的译文：\n"
             "英文：Welcome to FlowTrans.\n"
-            "上下文：We are testing real-time captions."
+            "上下文：We are testing real-time captions.",
+            operation="translation_final",
         )
 
     def synthesize_speech(self, text: str) -> DashScopeTtsResult:
         if not text.strip():
             raise ProviderRuntimeError("TTS text must not be empty")
 
+        started = perf_counter()
+        error_type = None
+        try:
+            return self._synthesize_speech(text)
+        except Exception as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            record_event(
+                "provider_call",
+                session_id=self._session_id,
+                operation="tts",
+                model=self._tts_model,
+                duration_ms=elapsed_ms(started),
+                outcome="ok" if error_type is None else "error",
+                error_type=error_type,
+                usage={"input_characters": len(text)},
+                usage_source="estimate",
+            )
+
+    def _synthesize_speech(self, text: str) -> DashScopeTtsResult:
         if self._tts_synthesizer is not None:
             try:
                 audio = self._tts_synthesizer.synthesize(
@@ -272,7 +325,7 @@ class DashScopeProvider:
             ]
         )
         try:
-            return self._call_qwen(prompt)
+            return self._call_qwen(prompt, operation="meeting_minutes")
         except ProviderRuntimeError as exc:
             raise ProviderRuntimeError(f"DashScope meeting minutes request failed: {exc}") from exc
 
@@ -303,9 +356,18 @@ class DashScopeProvider:
         return getattr(response, "text", str(payload))
 
     def _translate_speech_text(self, source_text: str, *, is_final: bool) -> str:
-        if not is_final and not self._should_translate_partial(source_text):
+        if not is_final and not self._should_translate_partial(source_text, self._last_partial_source):
             return self._last_partial_translation
-        self._next_text_model = self._text_model if is_final else self._realtime_text_model
+        translation = self._request_speech_translation(source_text, is_final=is_final)
+        if is_final:
+            self._last_partial_source = ""
+            self._last_partial_translation = ""
+        else:
+            self._last_partial_source = source_text
+            self._last_partial_translation = translation
+        return translation
+
+    def _request_speech_translation(self, source_text: str, *, is_final: bool) -> str:
         if is_final:
             instruction = (
                 "Please translate the following complete English speech subtitle into natural concise Chinese. "
@@ -318,25 +380,22 @@ class DashScopeProvider:
                 "It may be incomplete, so keep the translation natural but easy to revise later. "
                 "Only output the Chinese translation:"
             )
-        translation = self._call_qwen(f"{instruction}\n{source_text}")
-        if is_final:
-            self._last_partial_source = ""
-            self._last_partial_translation = ""
-        else:
-            self._last_partial_source = source_text
-            self._last_partial_translation = translation
-        return translation
+        return self._call_qwen(
+            f"{instruction}\n{source_text}",
+            operation="translation_final" if is_final else "translation_partial",
+            model=self._text_model if is_final else self._realtime_text_model,
+        )
 
     async def _translate_speech_text_async(self, source_text: str, *, is_final: bool) -> str:
         return await asyncio.to_thread(self._translate_speech_text, source_text, is_final=is_final)
 
-    def _should_translate_partial(self, source_text: str) -> bool:
+    def _should_translate_partial(self, source_text: str, previous_source: str) -> bool:
         current = self._normalize_partial_source(source_text)
         if self._is_partial_too_short(current):
             return False
-        if not self._last_partial_translation:
+        if not previous_source:
             return True
-        previous = self._normalize_partial_source(self._last_partial_source)
+        previous = self._normalize_partial_source(previous_source)
         if current == previous:
             return False
         return len(current) - len(previous) >= PARTIAL_TRANSLATION_MIN_TEXT_GROWTH
@@ -349,47 +408,82 @@ class DashScopeProvider:
             return True
         return len(source_text.split()) < PARTIAL_TRANSLATION_MIN_WORDS
 
-    def _call_qwen(self, prompt: str) -> str:
-        model = self._next_text_model
-        self._next_text_model = self._text_model
+    def _call_qwen(self, prompt: str, *, operation: str, model: str | None = None) -> str:
+        if model is None:
+            model = self._text_model
+        started = perf_counter()
+        error_type = None
+        status_code = None
+        provider_request_id = None
+        usage = {}
         try:
-            response = self._http_client.post(
-                self._endpoint,
-                headers={
-                    "Authorization": f"Bearer {self._api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "你是专业的同声传译字幕翻译助手。",
-                        },
-                        {
-                            "role": "user",
-                            "content": prompt,
-                        },
-                    ],
-                },
-                timeout=20.0,
-            )
-        except Exception as exc:
-            raise ProviderRuntimeError("DashScope text model request failed") from exc
-
-        if response.status_code < 200 or response.status_code >= 300:
-            raise ProviderRuntimeError("DashScope text model request failed")
-
-        try:
-            payload = response.json()
-            choices = payload["choices"]
-            content = choices[0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
             try:
-                content = payload["output"]["text"]
-            except (KeyError, TypeError) as fallback_exc:
-                raise ProviderRuntimeError("DashScope text model response is invalid") from fallback_exc
+                response = self._http_client.post(
+                    self._text_endpoint,
+                    headers={
+                        "Authorization": f"Bearer {self._api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": "你是专业的同声传译字幕翻译助手。"},
+                            {"role": "user", "content": prompt},
+                        ],
+                    },
+                    timeout=20.0,
+                )
+            except Exception as exc:
+                raise ProviderRuntimeError("DashScope text model request failed") from exc
 
-        if not isinstance(content, str) or not content.strip():
-            raise ProviderRuntimeError("DashScope text model response is invalid")
-        return content.strip()
+            status_code = response.status_code
+            provider_request_id = getattr(response, "headers", {}).get("x-request-id")
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+            if isinstance(payload, dict):
+                provider_request_id = provider_request_id or payload.get("request_id") or payload.get("id")
+                response_usage = payload.get("usage")
+                if isinstance(response_usage, dict):
+                    usage = {
+                        target: response_usage[key]
+                        for key, target in (
+                            ("prompt_tokens", "input_tokens"),
+                            ("completion_tokens", "output_tokens"),
+                            ("total_tokens", "total_tokens"),
+                        )
+                        if type(response_usage.get(key)) is int and response_usage[key] >= 0
+                    }
+
+            if status_code < 200 or status_code >= 300:
+                raise ProviderRuntimeError("DashScope text model request failed")
+
+            try:
+                content = payload["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                try:
+                    content = payload["output"]["text"]
+                except (KeyError, TypeError) as exc:
+                    raise ProviderRuntimeError("DashScope text model response is invalid") from exc
+
+            if not isinstance(content, str) or not content.strip():
+                raise ProviderRuntimeError("DashScope text model response is invalid")
+            return content.strip()
+        except Exception as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            record_event(
+                "provider_call",
+                session_id=self._session_id,
+                operation=operation,
+                model=model,
+                duration_ms=elapsed_ms(started),
+                outcome="ok" if error_type is None else "error",
+                error_type=error_type,
+                status_code=status_code,
+                provider_request_id=provider_request_id if isinstance(provider_request_id, str) else None,
+                usage=usage or None,
+                usage_source="provider" if usage else None,
+            )

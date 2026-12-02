@@ -3,11 +3,16 @@ import type { AudioChunkOut, RealtimeMessage } from "../types/events";
 type Handlers = {
   onOpen: () => void;
   onClose: () => void;
+  onError: (message: string) => void;
   onMessage: (message: RealtimeMessage) => void;
 };
 
+const FINISH_TIMEOUT_MS = 7000;
+
 export class RealtimeClient {
   private socket: WebSocket | null = null;
+  private finishPromise: Promise<boolean> | null = null;
+  private completeFinish: ((completed: boolean) => void) | null = null;
 
   constructor(
     private readonly url: string,
@@ -15,11 +20,35 @@ export class RealtimeClient {
   ) {}
 
   connect() {
-    this.socket = new WebSocket(this.url);
-    this.socket.onopen = this.handlers.onOpen;
-    this.socket.onclose = this.handlers.onClose;
-    this.socket.onmessage = (event) => {
-      this.handlers.onMessage(JSON.parse(event.data) as RealtimeMessage);
+    this.close();
+    const socket = new WebSocket(this.url);
+    this.socket = socket;
+    socket.onopen = () => {
+      if (this.socket === socket) this.handlers.onOpen();
+    };
+    socket.onerror = () => {
+      if (this.socket === socket) this.handlers.onError("无法连接实时翻译服务");
+    };
+    socket.onclose = () => {
+      if (this.socket !== socket) return;
+      this.socket = null;
+      this.completeFinish?.(false);
+      this.handlers.onClose();
+    };
+    socket.onmessage = (event) => {
+      if (this.socket !== socket) return;
+      let message: RealtimeMessage;
+      try {
+        message = JSON.parse(event.data) as RealtimeMessage;
+      } catch {
+        this.handlers.onError("实时翻译服务响应格式无效");
+        return;
+      }
+      if (message?.type === "session_finished") {
+        this.completeFinish?.(true);
+      } else if (message) {
+        this.handlers.onMessage(message);
+      }
     };
   }
 
@@ -29,8 +58,33 @@ export class RealtimeClient {
     }
   }
 
+  finish(): Promise<boolean> {
+    if (this.finishPromise) return this.finishPromise;
+    const socket = this.socket;
+    if (socket?.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+
+    const pending = new Promise<boolean>((resolve) => {
+      const timeout = setTimeout(() => this.completeFinish?.(false), FINISH_TIMEOUT_MS);
+      this.completeFinish = (completed) => {
+        clearTimeout(timeout);
+        this.completeFinish = null;
+        this.finishPromise = null;
+        resolve(completed);
+      };
+    });
+    this.finishPromise = pending;
+    try {
+      socket.send(JSON.stringify({ type: "finish" }));
+    } catch {
+      this.completeFinish?.(false);
+    }
+    return pending;
+  }
+
   close() {
-    this.socket?.close();
+    const socket = this.socket;
     this.socket = null;
+    this.completeFinish?.(false);
+    socket?.close();
   }
 }

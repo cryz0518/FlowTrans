@@ -18,7 +18,7 @@ import {
   type MeetingMinutesHistoryRecord,
 } from "./services/meetingMinutesHistory";
 import "./types/desktop";
-import type { InputSource } from "./types/events";
+import type { InputSource, SubtitleEvent } from "./types/events";
 
 type ActiveView = "subtitles" | "minutes";
 type MeetingMinutesStatus = "idle" | "generating" | "ready";
@@ -38,12 +38,13 @@ export function App() {
   const [selectedMeetingMinutesHistoryId, setSelectedMeetingMinutesHistoryId] = useState<string | null>(
     () => loadMeetingMinutesHistory()[0]?.id ?? null,
   );
-  const chunkIndexRef = useRef(0);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const latestSessionIdRef = useRef<string | undefined>();
+  const stoppingRef = useRef(false);
   const ttsPlaybackActiveRef = useRef(false);
-  const session = useRealtimeSession("ws://127.0.0.1:8000/ws/realtime", { ttsEnabled });
+  const session = useRealtimeSession(undefined, { ttsEnabled });
   const capture = useAudioCapture();
-  const isConnected = session.connectionStatus === "connected";
-  const isRunning = runningRequested || isConnected || capture.captureStatus === "recording";
+  const isRunning = runningRequested;
   ttsPlaybackActiveRef.current = session.ttsPlaybackActive;
   const desktopControlsAvailable = window.flowtransDesktop !== undefined;
 
@@ -69,61 +70,68 @@ export function App() {
   }, [desktopControlsAvailable, isRunning, ttsEnabled]);
 
   useEffect(() => {
-    if (capture.captureStatus === "error") {
+    if (session.connectionClosed && activeSessionIdRef.current && !stoppingRef.current) {
+      activeSessionIdRef.current = null;
+      capture.stop();
       setRunningRequested(false);
     }
-  }, [capture.captureStatus]);
+  }, [capture, session.connectionClosed]);
 
   const start = useCallback(async () => {
+    if (activeSessionIdRef.current) return;
+    const sessionId = crypto.randomUUID();
+    activeSessionIdRef.current = sessionId;
+    latestSessionIdRef.current = sessionId;
+    let chunkIndex = 0;
     setRunningRequested(true);
     session.connect();
-    await capture.start(inputSource, (audio) => {
-      if (!shouldSendCapturedAudio(inputSource, ttsPlaybackActiveRef.current)) {
+    const started = await capture.start(inputSource, (audio) => {
+      if (activeSessionIdRef.current !== sessionId || !shouldSendCapturedAudio(inputSource, ttsPlaybackActiveRef.current)) {
         return;
       }
 
       session.sendChunk({
-        session_id: "browser-session",
-        chunk_index: chunkIndexRef.current,
+        session_id: sessionId,
+        chunk_index: chunkIndex,
         captured_at_ms: Date.now(),
         input_source: inputSource,
         mime_type: audio.mimeType,
         payload_b64: audio.payloadB64,
       });
-      chunkIndexRef.current += 1;
+      chunkIndex += 1;
     });
+    if (!started && activeSessionIdRef.current === sessionId && !stoppingRef.current) {
+      activeSessionIdRef.current = null;
+      setRunningRequested(false);
+      session.disconnect();
+    }
   }, [capture, inputSource, session]);
 
-  const generateMeetingMinutes = useCallback(() => {
+  const generateMeetingMinutes = useCallback(async (subtitles: SubtitleEvent[], sessionId?: string) => {
     setActiveView("minutes");
     setMeetingMinutesStatus("generating");
     setMeetingMinutesProgress(35);
     setSelectedMeetingMinutesHistoryId(null);
 
-    window.setTimeout(async () => {
-      try {
-        const markdown = await generateMeetingMinutesWithAi(session.subtitles);
-        const record = createMeetingMinutesHistoryRecord({
-          markdown,
-          subtitles: session.subtitles,
-        });
-        const nextHistory = saveMeetingMinutesHistoryRecord(record);
-        setMeetingMinutesHistory(nextHistory);
-        setSelectedMeetingMinutesHistoryId(record.id);
-        setMeetingMinutesContent(markdown);
-      } catch (error) {
-        setMeetingMinutesContent(
-          [
-            "# 会议纪要生成失败",
-            "",
-            error instanceof Error ? error.message : "Meeting minutes generation failed",
-          ].join("\n"),
-        );
-      }
-      setMeetingMinutesProgress(100);
-      setMeetingMinutesStatus("ready");
-    }, 200);
-  }, [session.subtitles]);
+    try {
+      const markdown = await generateMeetingMinutesWithAi(subtitles, { sessionId });
+      const record = createMeetingMinutesHistoryRecord({ markdown, subtitles });
+      const nextHistory = saveMeetingMinutesHistoryRecord(record);
+      setMeetingMinutesHistory(nextHistory);
+      setSelectedMeetingMinutesHistoryId(record.id);
+      setMeetingMinutesContent(markdown);
+    } catch (error) {
+      setMeetingMinutesContent(
+        [
+          "# 会议纪要生成失败",
+          "",
+          error instanceof Error ? error.message : "Meeting minutes generation failed",
+        ].join("\n"),
+      );
+    }
+    setMeetingMinutesProgress(100);
+    setMeetingMinutesStatus("ready");
+  }, []);
 
   const saveMeetingMinutes = useCallback(() => {
     if (meetingMinutesContent) {
@@ -162,14 +170,19 @@ export function App() {
     [selectedMeetingMinutesHistoryId],
   );
 
-  const stop = useCallback((options: { askMeetingMinutes?: boolean } = {}) => {
+  const stop = useCallback(async (options: { askMeetingMinutes?: boolean } = {}) => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || stoppingRef.current) return;
+    stoppingRef.current = true;
+    capture.stop({ flush: true });
+    const { completed, subtitles } = await session.finish();
+    activeSessionIdRef.current = null;
+    stoppingRef.current = false;
     setRunningRequested(false);
-    capture.stop();
-    session.disconnect();
-    chunkIndexRef.current = 0;
 
-    if (options.askMeetingMinutes !== false && window.confirm("是否要生成会议纪要？")) {
-      generateMeetingMinutes();
+    const prompt = completed ? "是否要生成会议纪要？" : "末尾字幕可能不完整。是否用已收到的字幕生成会议纪要？";
+    if (options.askMeetingMinutes !== false && window.confirm(prompt)) {
+      void generateMeetingMinutes(subtitles, sessionId);
     }
   }, [capture, generateMeetingMinutes, session]);
 
@@ -182,7 +195,7 @@ export function App() {
       if (command === "start") {
         void start();
       } else if (command === "stop") {
-        stop({ askMeetingMinutes: false });
+        void stop({ askMeetingMinutes: false });
       } else if (command.type === "tts") {
         setTtsEnabled(command.enabled);
       }
@@ -198,8 +211,8 @@ export function App() {
         </div>
       </header>
       <StatusBar
-        status={capture.captureStatus === "recording" ? "connected" : session.connectionStatus}
-        detail={capture.captureError ?? undefined}
+        status={capture.captureStatus === "error" ? "error" : session.connectionStatus}
+        detail={capture.captureError ?? session.connectionError ?? undefined}
       />
       <div className="workbench">
         <ControlPanel
@@ -223,7 +236,7 @@ export function App() {
             content={meetingMinutesContent}
             historyRecords={meetingMinutesHistory}
             selectedHistoryId={selectedMeetingMinutesHistoryId}
-            onGenerate={generateMeetingMinutes}
+            onGenerate={() => void generateMeetingMinutes(session.subtitles, latestSessionIdRef.current)}
             onSave={saveMeetingMinutes}
             onHistorySelect={selectMeetingMinutesHistory}
             onHistoryDelete={deleteMeetingMinutesHistory}
