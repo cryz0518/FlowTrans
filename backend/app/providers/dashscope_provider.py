@@ -1,4 +1,5 @@
 import asyncio
+import re
 from contextlib import suppress
 from dataclasses import dataclass
 from time import perf_counter
@@ -12,6 +13,10 @@ from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSession
 PARTIAL_TRANSLATION_MIN_TEXT_GROWTH = 12
 PARTIAL_TRANSLATION_MIN_CHARS = 6
 PARTIAL_TRANSLATION_MIN_WORDS = 2
+PARTIAL_TRANSLATION_429_COOLDOWN_SECONDS = 4
+CLAUSE_ENDINGS = ",.!?;:，。！？；：．"
+CLAUSE_CLOSERS = "\"'’”)]）】"
+CLAUSE_END = re.compile(r"""(?:[,.!?;:](?=$|[\s"'’”)\]!?.,;:])|[，。！？；：．])["'’”)\]）】]*""")
 TTS_COMPLETION_TIMEOUT_MS = 8_000
 
 
@@ -29,6 +34,23 @@ class DashScopeProviderResult:
     translated_text: str
     is_final: bool
     reason: str | None = None
+
+
+def _normalize_partial_source(source_text: str) -> str:
+    return source_text.strip().rstrip(CLAUSE_ENDINGS + CLAUSE_CLOSERS).strip().casefold()
+
+
+def matches_translation_prefix(source_text: str, prefix: str) -> bool:
+    source = source_text.strip().casefold()
+    covered = _normalize_partial_source(prefix)
+    if not covered or not source.startswith(covered):
+        return False
+    tail = source[len(covered):]
+    if not tail:
+        return True
+    if covered[-1].isdigit() and re.match(r"[,.，．]\d", tail):
+        return False
+    return not (covered[-1].isalnum() and tail[0].isalnum())
 
 
 @dataclass(frozen=True)
@@ -94,7 +116,7 @@ class DashScopeProvider:
         api_key: str | None,
         asr_endpoint: str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
         asr_model: str = "qwen3-asr-flash-realtime",
-        realtime_text_model: str = "qwen-turbo",
+        realtime_text_model: str = "qwen-flash",
         text_model: str = "qwen-plus",
         tts_endpoint: str = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
         tts_model: str = "cosyvoice-v3-flash",
@@ -124,6 +146,7 @@ class DashScopeProvider:
         self._tts_synthesizer = tts_synthesizer or DashScopeTtsSynthesizer()
         self._last_partial_source = ""
         self._last_partial_translation = ""
+        self._partial_retry_at = 0.0
         self._session_id: str | None = None
         self._finishing = False
         self._asr_session = asr_session or DashScopeAsrSession(
@@ -190,10 +213,18 @@ class DashScopeProvider:
     async def receive_transcript(self) -> AsrTranscript | None:
         return await self._asr_session.receive_transcript()
 
-    async def translate_transcript(self, transcript: AsrTranscript, *, previous_source: str = "") -> str | None:
-        if not transcript.is_final and (self._finishing or not self._should_translate_partial(transcript.text, previous_source)):
-            return None
-        return await asyncio.to_thread(self._request_speech_translation, transcript.text, is_final=transcript.is_final)
+    async def translate_transcript(
+        self, transcript: AsrTranscript, *, previous_source: str = ""
+    ) -> DashScopeProviderResult | None:
+        source_text = transcript.text
+        if not transcript.is_final:
+            source_text = self._partial_translation_source(source_text, previous_source)
+            if source_text is None:
+                return None
+        translated_text = await asyncio.to_thread(self._request_speech_translation, source_text, is_final=transcript.is_final)
+        return DashScopeProviderResult(
+            source_text, translated_text, transcript.is_final, "根据完整语句修正翻译" if transcript.is_final else None
+        )
 
     async def receive_transcript_translation(self) -> DashScopeProviderResult | None:
         transcript = await self.receive_transcript()
@@ -363,8 +394,10 @@ class DashScopeProvider:
         return getattr(response, "text", str(payload))
 
     def _translate_speech_text(self, source_text: str, *, is_final: bool) -> str:
-        if not is_final and not self._should_translate_partial(source_text, self._last_partial_source):
-            return self._last_partial_translation
+        if not is_final:
+            source_text = self._partial_translation_source(source_text, self._last_partial_source)
+            if source_text is None:
+                return self._last_partial_translation
         translation = self._request_speech_translation(source_text, is_final=is_final)
         if is_final:
             self._last_partial_source = ""
@@ -396,24 +429,31 @@ class DashScopeProvider:
     async def _translate_speech_text_async(self, source_text: str, *, is_final: bool) -> str:
         return await asyncio.to_thread(self._translate_speech_text, source_text, is_final=is_final)
 
-    def _should_translate_partial(self, source_text: str, previous_source: str) -> bool:
-        current = self._normalize_partial_source(source_text)
-        if self._is_partial_too_short(current):
-            return False
-        if not previous_source:
-            return True
-        previous = self._normalize_partial_source(previous_source)
+    def _partial_translation_source(self, source_text: str, previous_source: str) -> str | None:
+        if self._finishing or perf_counter() < self._partial_retry_at:
+            return None
+        current = _normalize_partial_source(source_text)
+        previous = _normalize_partial_source(previous_source)
         if current == previous:
-            return False
-        return len(current) - len(previous) >= PARTIAL_TRANSLATION_MIN_TEXT_GROWTH
+            return None
 
-    def _normalize_partial_source(self, source_text: str) -> str:
-        return source_text.strip().rstrip(".,!?;:").strip().lower()
+        for boundary in reversed(list(CLAUSE_END.finditer(source_text))):
+            index = boundary.start()
+            if index > 0 and source_text[index] in ",.，．" and source_text[index - 1].isdigit():
+                tail = source_text[boundary.end():].lstrip()
+                if not tail or tail[0].isdigit():
+                    continue
+            prefix = source_text[:boundary.end()]
+            if sum(character.isalnum() for character in prefix) >= 2:
+                if not matches_translation_prefix(previous, prefix):
+                    return prefix
+                break
 
-    def _is_partial_too_short(self, source_text: str) -> bool:
-        if len(source_text) < PARTIAL_TRANSLATION_MIN_CHARS:
-            return True
-        return len(source_text.split()) < PARTIAL_TRANSLATION_MIN_WORDS
+        if len(current) < PARTIAL_TRANSLATION_MIN_CHARS or len(current.split()) < PARTIAL_TRANSLATION_MIN_WORDS:
+            return None
+        if previous and len(current) - len(previous) < PARTIAL_TRANSLATION_MIN_TEXT_GROWTH:
+            return None
+        return source_text
 
     def _call_qwen(self, prompt: str, *, operation: str, model: str | None = None) -> str:
         if model is None:
@@ -444,6 +484,8 @@ class DashScopeProvider:
                 raise ProviderRuntimeError("DashScope text model request failed") from exc
 
             status_code = response.status_code
+            if status_code == 429 and operation == "translation_partial":
+                self._partial_retry_at = perf_counter() + PARTIAL_TRANSLATION_429_COOLDOWN_SECONDS
             provider_request_id = getattr(response, "headers", {}).get("x-request-id")
             try:
                 payload = response.json()

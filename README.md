@@ -9,6 +9,7 @@ https://www.bilibili.com/video/BV1UfEt63EtE?t=17.6
 
 - 实时音频采集：支持麦克风和系统音频输入。
 - 实时中英字幕：左栏显示英文原文，右栏显示中文翻译。
+- 实时预译：识别到逗号、句号等子句边界时，提前翻译已说完的片段。整句结束后再校正。
 - 翻译自动修正：partial 字幕实时显示，final 字幕根据完整语句修正。
 - 中文语音播报：可开启中文 TTS 播报，按顺序播放已就绪的最终译文。较慢的译文可以继续显示在字幕中，播报在短暂等待后会继续。
 - 桌面悬浮翻译：Electron 桌面端支持置顶悬浮字幕窗口，对照模式上方显示英文、下方显示同一句中文。
@@ -26,6 +27,8 @@ Copy-Item .env.example .env
 ```
 
 使用真实链路时，在 `.env` 填写 `DASHSCOPE_API_KEY`。文件中填写的密钥优先于同名系统环境变量。离线演示时设置 `PROVIDER_MODE=fake`。`FLOWTRANS_BACKEND_URL` 控制本地后端地址，`VITE_DEV_SERVER_URL` 控制开发页面的 HTTP 地址。已有 `backend/.env` 的环境请把配置迁入根目录 `.env`。改完配置后重启对应进程。
+
+临时翻译默认使用 `DASHSCOPE_REALTIME_TEXT_MODEL=qwen-flash`，最终译文使用 `DASHSCOPE_TEXT_MODEL`。已有 `.env` 若仍使用被限流的 `qwen-turbo`，可切换到 `qwen-flash`。临时翻译按百炼模型用量计费。
 
 `.env` 已被 Git 忽略。Electron 构建只嵌入公开的后端地址。安装后如需更换地址，可在可执行文件旁放置只含 `FLOWTRANS_BACKEND_URL` 的 `.env`。
 

@@ -123,7 +123,7 @@ describe("FloatingSubtitleWindow", () => {
     expect(screen.getByText("吃了棒棒糖，冰淇淋，还坐了过山车。")).toBeInTheDocument();
   });
 
-  it("holds a translated pair during a pending update and clears it for a new record", () => {
+  it("holds a translated preview through empty waits and clears it for a new session or record", () => {
     let subtitleListener: ((snapshot: FloatingSubtitleSnapshot) => void) | undefined;
     const requestFloatingState = vi.fn(async () => undefined);
     window.flowtransDesktop = {
@@ -150,12 +150,22 @@ describe("FloatingSubtitleWindow", () => {
     expect(screen.getByText("上一句")).toBeInTheDocument();
     expect(screen.queryByText("New sentence")).not.toBeInTheDocument();
 
+    const preview = { ...pending, sourceText: "New", translatedText: "接下来" };
+    act(() => subtitleListener?.({ sessionId: "session", current: preview }));
+    act(() => subtitleListener?.({ sessionId: "session", current: prior, pendingDisplayKeys: ["newer", preview.displayKey] }));
+    expect(screen.getByText("New")).toBeInTheDocument();
+    expect(screen.getByText("接下来")).toBeInTheDocument();
+    expect(screen.queryByText("上一句")).not.toBeInTheDocument();
+
     act(() => subtitleListener?.({ sessionId: "session", current: { ...pending, translatedText: "下一句" } }));
     expect(screen.getByText("New sentence")).toBeInTheDocument();
     expect(screen.getByText("下一句")).toBeInTheDocument();
+    act(() => subtitleListener?.({ sessionId: "another-session", current: pending }));
+    expect(screen.getByText("翻译中...")).toBeInTheDocument();
+    expect(screen.queryByText("下一句")).not.toBeInTheDocument();
+
     act(() => subtitleListener?.({ current: null }));
     expect(screen.getByText("等待字幕同步")).toBeInTheDocument();
-    expect(screen.queryByText("下一句")).not.toBeInTheDocument();
   });
 
   it("shows the shared start state and sends start and stop commands", () => {

@@ -106,6 +106,7 @@ export function useRealtimeSession(
             ? {
                 ...item,
                 translated_text: event.translated_text,
+                translation_source_text: event.translation_source_text,
                 translation_pending: event.translation_pending ?? item.translation_pending,
                 reason: event.reason,
               }

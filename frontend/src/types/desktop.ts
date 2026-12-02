@@ -11,6 +11,7 @@ export type FloatingSubtitleItem = {
 export type FloatingSubtitleSnapshot = {
   current: FloatingSubtitleItem | null;
   sessionId?: string;
+  pendingDisplayKeys?: string[];
 };
 
 export type FloatingControlState = {

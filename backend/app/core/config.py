@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     dashscope_asr_endpoint: str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
     dashscope_asr_model: str = "qwen3-asr-flash-realtime"
     dashscope_text_endpoint: str = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-    dashscope_realtime_text_model: str = "qwen-turbo"
+    dashscope_realtime_text_model: str = "qwen-flash"
     dashscope_text_model: str = "qwen-plus"
     dashscope_tts_endpoint: str = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
     dashscope_tts_model: str = "cosyvoice-v3-flash"

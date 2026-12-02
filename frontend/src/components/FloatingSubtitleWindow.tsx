@@ -32,8 +32,12 @@ export function FloatingSubtitleWindow({ initialSnapshot = emptySnapshot }: Prop
     const desktop = window.flowtransDesktop;
     const unsubscribeSubtitles = desktop?.onFloatingSubtitles((next) => {
       setSnapshot((previous) => {
-        if (next.current && !next.current.translationFailed && !next.current.translatedText.trim() && next.sessionId &&
-            next.sessionId === previous.sessionId && previous.current?.translatedText.trim()) {
+        const waitsWithoutPair = next.current && !next.current.translationFailed && !next.current.translatedText.trim();
+        const current = previous.current;
+        const wouldShowOlderPair = current && next.current?.displayKey !== current.displayKey &&
+          next.pendingDisplayKeys?.includes(current.displayKey);
+        if (next.sessionId && next.sessionId === previous.sessionId && current?.translatedText.trim() &&
+            (waitsWithoutPair || wouldShowOlderPair)) {
           return previous;
         }
         return next;

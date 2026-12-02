@@ -90,5 +90,6 @@ function isStoredSubtitle(value: unknown): value is SubtitleEvent {
     (typeof subtitle.replaces_event_id === "string" || subtitle.replaces_event_id === null) &&
     (typeof subtitle.reason === "string" || subtitle.reason === null) &&
     (subtitle.utterance_id === undefined || typeof subtitle.utterance_id === "string") &&
+    (subtitle.translation_source_text === undefined || typeof subtitle.translation_source_text === "string") &&
     (subtitle.translation_pending === undefined || typeof subtitle.translation_pending === "boolean");
 }

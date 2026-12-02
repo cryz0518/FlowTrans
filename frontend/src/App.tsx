@@ -159,8 +159,15 @@ export function App() {
     setSelectedMeetingMinutesHistoryId(null);
 
     try {
-      const markdown = await generateMeetingMinutesWithAi(subtitles, { sessionId });
-      const record = createMeetingMinutesHistoryRecord({ markdown, subtitles });
+      const subtitlesForMinutes = subtitles.map((subtitle) => {
+        const { translation_pending, translation_source_text, source_text } = subtitle;
+        if (translation_pending || (translation_source_text && translation_source_text !== source_text)) {
+          return { ...subtitle, translated_text: "" };
+        }
+        return subtitle;
+      });
+      const markdown = await generateMeetingMinutesWithAi(subtitlesForMinutes, { sessionId });
+      const record = createMeetingMinutesHistoryRecord({ markdown, subtitles: subtitlesForMinutes });
       const nextHistory = saveMeetingMinutesHistoryRecord(record);
       setMeetingMinutesHistory(nextHistory);
       setSelectedMeetingMinutesHistoryId(record.id);

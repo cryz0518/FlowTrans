@@ -301,6 +301,23 @@ describe("App", () => {
     expect(screen.getByRole("complementary", { name: "历史会议纪要" })).toHaveTextContent("会议纪要");
   });
 
+  it("uses the full English and omits an archived clause preview when generating minutes", async () => {
+    const preview: SubtitleEvent = {
+      event_id: "sentence", session_id: "record", event_type: "final", source_text: "I see, let's begin.",
+      translated_text: "我明白了", translation_source_text: "I see,", translation_pending: false,
+      replaces_event_id: null, reason: null,
+    };
+    localStorage.setItem("flowtrans.translationHistory.v1", JSON.stringify([{
+      id: "record", title: "部分译文", createdAt: "2026-12-02T11:00:00Z", subtitles: [preview],
+    }]));
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^部分译文\s/ }));
+    fireEvent.click(screen.getByRole("button", { name: "会议纪要" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "生成会议纪要" })));
+
+    expect(generateMeetingMinutes).toHaveBeenCalledWith([{ ...preview, translated_text: "" }], { sessionId: "record" });
+  });
+
   it("loads local meeting minutes history with bilingual transcript pairs", () => {
     localStorage.setItem(
       "flowtrans.meetingMinutesHistory.v1",

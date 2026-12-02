@@ -40,12 +40,63 @@ describe("toFloatingSubtitleSnapshot", () => {
     const final = event({ event_id: "final", source_text: "A complete sentence", translated_text: "", translation_pending: true });
     const partial = event({ event_id: "partial", event_type: "partial", source_text: "Changing topics", translated_text: "", translation_pending: true });
 
-    expect(toFloatingSubtitleSnapshot([previous, final, partial]).current?.eventId).toBe("previous");
+    expect(toFloatingSubtitleSnapshot([previous, final, partial])).toMatchObject({
+      current: { eventId: "previous" },
+      pendingDisplayKeys: ["session:changing topics", "session:a complete sentence"],
+    });
     expect(toFloatingSubtitleSnapshot([
       previous,
       { ...final, translated_text: "一句完整的话", translation_pending: false },
       partial,
     ]).current).toMatchObject({ eventId: "final", sourceText: "A complete sentence", translatedText: "一句完整的话" });
+  });
+
+  it("prefers the translated part of the current utterance as ASR adds words or changes punctuation", () => {
+    const previous = event({ event_id: "previous" });
+    const preview = event({
+      event_id: "preview",
+      event_type: "partial",
+      utterance_id: "current",
+      source_text: "Thanks, our meeting starts now.",
+      translated_text: "谢谢",
+      translation_pending: true,
+      translation_source_text: "Thanks,",
+    });
+
+    expect(toFloatingSubtitleSnapshot([previous, preview]).current).toMatchObject({
+      eventId: "preview",
+      displayKey: "session:current",
+      sourceText: "Thanks,",
+      translatedText: "谢谢",
+    });
+    expect(toFloatingSubtitleSnapshot([previous, { ...preview, source_text: "Thanks. Our meeting starts now." }]).current)
+      .toMatchObject({ sourceText: "Thanks,", translatedText: "谢谢" });
+    expect(toFloatingSubtitleSnapshot([
+      previous,
+      {
+        ...preview,
+        event_type: "final",
+        translation_pending: false,
+        translation_source_text: undefined,
+        translated_text: "谢谢，我们的会议现在开始。",
+      },
+    ]).current).toMatchObject({ sourceText: preview.source_text, translatedText: "谢谢，我们的会议现在开始。" });
+  });
+
+  it("does not pair a pending legacy translation with English of unknown alignment", () => {
+    const pending = event({
+      event_id: "pending",
+      utterance_id: "current",
+      source_text: "Thanks, our meeting starts now.",
+      translated_text: "谢谢",
+      translation_pending: true,
+    });
+
+    expect(toFloatingSubtitleSnapshot([pending]).current).toMatchObject({ translatedText: "" });
+    expect(toFloatingSubtitleSnapshot([event({ event_id: "previous" }), pending])).toMatchObject({
+      current: { eventId: "previous" },
+      pendingDisplayKeys: ["session:current"],
+    });
   });
 
   it("keeps a new session from showing translated text from an earlier one", () => {
