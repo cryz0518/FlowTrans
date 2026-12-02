@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.core.config import get_settings
 from app.core.telemetry import elapsed_ms, record_event
 from app.models.events import AudioChunkIn
-from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError
+from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError, DashScopeAsrStartupError
 from app.providers.dashscope_provider import MissingDashScopeApiKey, ProviderRuntimeError
 from app.providers.factory import create_provider
 from app.services.audio_ingest import AudioIngestService
@@ -279,6 +279,8 @@ async def realtime(websocket: WebSocket) -> None:
                         first_subtitle = False
             except ValidationError:
                 await websocket.send_json({"type": "error", "message": "Invalid audio chunk"})
+            except DashScopeAsrStartupError:
+                raise
             except (ValueError, ProviderRuntimeError, DashScopeAsrSessionError) as exc:
                 record_event("realtime_chunk_error", session_id=session_id, outcome="error", error_type=type(exc).__name__)
                 await websocket.send_json({"type": "error", "message": str(exc)})
@@ -293,7 +295,7 @@ async def realtime(websocket: WebSocket) -> None:
             outcome=outcome,
             error_type=type(exc).__name__,
         )
-        if isinstance(exc, MissingDashScopeApiKey):
+        if isinstance(exc, (MissingDashScopeApiKey, DashScopeAsrStartupError)):
             message = str(exc)
         elif isinstance(exc, TimeoutError) and finishing.is_set():
             message = "Timed out while waiting for final subtitles"

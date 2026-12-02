@@ -1,10 +1,10 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 from urllib.parse import urlsplit
 
 from pydantic import ValidationInfo, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -32,6 +32,21 @@ class Settings(BaseSettings):
     dashscope_tts_voice: str = "longanyang"
     dashscope_tts_format: str = "mp3"
     dashscope_tts_sample_rate: int = 24000
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[Callable[[], dict[str, object]], ...]:
+        def dotenv_api_key() -> dict[str, object]:
+            key = dotenv_settings().get("dashscope_api_key")
+            return {"dashscope_api_key": key} if key else {}
+
+        return init_settings, dotenv_api_key, env_settings, dotenv_settings, file_secret_settings
 
     @field_validator("flowtrans_backend_url", "vite_dev_server_url")
     @classmethod

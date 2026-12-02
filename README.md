@@ -24,7 +24,7 @@ https://www.bilibili.com/video/BV1UfEt63EtE?t=17.6
 Copy-Item .env.example .env
 ```
 
-使用真实链路时，在 `.env` 填写 `DASHSCOPE_API_KEY`。离线演示时设置 `PROVIDER_MODE=fake`。`FLOWTRANS_BACKEND_URL` 控制本地后端地址，`VITE_DEV_SERVER_URL` 控制开发页面的 HTTP 地址。已有 `backend/.env` 的环境请把配置迁入根目录 `.env`。改完配置后重启对应进程。
+使用真实链路时，在 `.env` 填写 `DASHSCOPE_API_KEY`。文件中填写的密钥优先于同名系统环境变量。离线演示时设置 `PROVIDER_MODE=fake`。`FLOWTRANS_BACKEND_URL` 控制本地后端地址，`VITE_DEV_SERVER_URL` 控制开发页面的 HTTP 地址。已有 `backend/.env` 的环境请把配置迁入根目录 `.env`。改完配置后重启对应进程。
 
 `.env` 已被 Git 忽略。Electron 构建只嵌入公开的后端地址。安装后如需更换地址，可在可执行文件旁放置只含 `FLOWTRANS_BACKEND_URL` 的 `.env`。
 
@@ -35,7 +35,7 @@ Copy-Item .env.example .env
 ```powershell
 cd backend
 conda run -n flowtrans python -m pip install -e ".[dev]"
-conda run -n flowtrans python -m app
+conda run --no-capture-output -n flowtrans python -m app
 ```
 
 后端默认地址：

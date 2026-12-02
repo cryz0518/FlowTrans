@@ -2,11 +2,13 @@ import base64
 import asyncio
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
 
 from app.providers.dashscope_asr import (
     AsrTranscript,
     DashScopeAsrSession,
     DashScopeAsrSessionError,
+    DashScopeAsrStartupError,
     default_connect,
 )
 
@@ -27,6 +29,9 @@ class FakeAsrWebSocket:
             self.fail_audio_append_once = False
             raise RuntimeError("connection closed")
         self.sent.append(payload)
+        if payload["type"] == "session.update":
+            index = 1 if self.messages and self.messages[0].get("type") == "session.created" else 0
+            self.messages.insert(index, {"type": "session.updated"})
 
     async def receive_json(self) -> dict:
         if not self.messages:
@@ -84,6 +89,7 @@ async def test_asr_session_connects_with_model_and_api_key() -> None:
     assert connector.calls[0]["headers"]["Authorization"] == "Bearer test-key"
     assert connector.calls[0]["headers"]["OpenAI-Beta"] == "realtime=v1"
     assert websocket.sent[0]["type"] == "session.update"
+    assert websocket.sent[0]["event_id"]
     assert websocket.sent[0]["session"]["modalities"] == ["text"]
     assert websocket.sent[0]["session"]["input_audio_format"] == "pcm"
     assert websocket.sent[0]["session"]["sample_rate"] == 16000
@@ -123,10 +129,10 @@ async def test_asr_session_appends_audio_chunk_and_parses_partial() -> None:
 
     transcript = await session.send_audio(b"abc", mime_type="audio/pcm;rate=16000;channels=1")
 
-    assert websocket.sent[-1] == {
-        "type": "input_audio_buffer.append",
-        "audio": base64.b64encode(b"abc").decode("ascii"),
-    }
+    append = websocket.sent[-1]
+    assert append["type"] == "input_audio_buffer.append"
+    assert append["audio"] == base64.b64encode(b"abc").decode("ascii")
+    assert append["event_id"] != websocket.sent[0]["event_id"]
     assert transcript == AsrTranscript(text="Welcome to", is_final=False, item_id="first")
     assert await session.receive_transcript() == AsrTranscript(text="Welcome to", is_final=False, item_id="second")
 
@@ -158,10 +164,28 @@ async def test_asr_session_appends_audio_without_waiting_for_transcript() -> Non
             "stash": "",
         }
     ]
-    assert websocket.sent[-1] == {
-        "type": "input_audio_buffer.append",
-        "audio": base64.b64encode(b"abc").decode("ascii"),
-    }
+    assert websocket.sent[-1]["type"] == "input_audio_buffer.append"
+    assert websocket.sent[-1]["audio"] == base64.b64encode(b"abc").decode("ascii")
+
+
+@pytest.mark.asyncio
+async def test_asr_rejects_audio_when_upstream_closes_before_session_update(monkeypatch) -> None:
+    class ClosingSocket(FakeAsrWebSocket):
+        async def receive_json(self) -> dict:
+            raise ConnectionClosedError(None, None)
+
+    records = []
+    monkeypatch.setattr("app.providers.dashscope_asr.record_event", lambda name, **fields: records.append(fields))
+    websocket = ClosingSocket()
+    session = DashScopeAsrSession(api_key="test-key", model="test-model", connect=FakeConnector(websocket))
+
+    with pytest.raises(DashScopeAsrStartupError, match="WebSocket 1006"):
+        await session.append_audio(b"abc", mime_type="audio/pcm;rate=16000;channels=1")
+
+    assert [event["type"] for event in websocket.sent] == ["session.update"]
+    assert websocket.closed and not session.connected
+    assert records[0]["close_code"] == 1006
+    assert records[0]["usage"]["submitted_audio_ms"] == 0
 
 
 @pytest.mark.asyncio
@@ -180,10 +204,8 @@ async def test_asr_session_reconnects_and_retries_when_append_send_fails() -> No
     assert len(connector.calls) == 2
     assert failed_websocket.closed is True
     assert recovered_websocket.sent[0]["type"] == "session.update"
-    assert recovered_websocket.sent[-1] == {
-        "type": "input_audio_buffer.append",
-        "audio": base64.b64encode(b"abc").decode("ascii"),
-    }
+    assert recovered_websocket.sent[-1]["type"] == "input_audio_buffer.append"
+    assert recovered_websocket.sent[-1]["audio"] == base64.b64encode(b"abc").decode("ascii")
 
 
 @pytest.mark.asyncio
