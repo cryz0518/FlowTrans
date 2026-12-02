@@ -53,11 +53,13 @@ def test_session_store_tracks_chunk_count() -> None:
     )
 
     service.accept_chunk(chunk)
+    service.accept_chunk(chunk.model_copy(update={"chunk_index": 1}))
     session = store.get_session("session-a")
 
     assert session.session_id == "session-a"
     assert session.input_source == "system"
-    assert session.chunk_count == 1
+    assert session.chunk_count == 2
+    assert session.audio_byte_count == 6
 
 
 def test_audio_chunk_rejects_input_source_change_for_existing_session() -> None:

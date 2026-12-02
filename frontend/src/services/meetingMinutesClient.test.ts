@@ -30,7 +30,7 @@ describe("generateMeetingMinutes", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await generateMeetingMinutes([subtitle()], { apiBaseUrl: "http://127.0.0.1:8000" });
+    const result = await generateMeetingMinutes([subtitle()], { apiBaseUrl: "http://127.0.0.1:8000", sessionId: "session" });
 
     expect(result).toBe("# 会议纪要");
     expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:8000/api/meeting-minutes/generate", {
@@ -39,6 +39,7 @@ describe("generateMeetingMinutes", () => {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
+        session_id: "session",
         subtitles: [
           {
             event_id: "event-1",
@@ -51,19 +52,22 @@ describe("generateMeetingMinutes", () => {
     });
   });
 
-  it("uses backend base URL for file protocol desktop pages", async () => {
+  it("uses the packaged Electron bridge for meeting minutes", async () => {
     vi.stubGlobal("location", { protocol: "file:" });
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ markdown: "# 会议纪要" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
+    const generate = vi.fn(async () => ({
+      status: 200,
+      statusText: "OK",
+      headers: { "Content-Type": "application/json" },
+      body: new TextEncoder().encode(JSON.stringify({ markdown: "# 会议纪要" })).buffer,
+    }));
+    const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("flowtransBackend", { generateMeetingMinutes: generate });
 
-    await generateMeetingMinutes([subtitle()]);
+    await expect(generateMeetingMinutes([subtitle()], { sessionId: "session" })).resolves.toBe("# 会议纪要");
 
-    expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:8000/api/meeting-minutes/generate", expect.any(Object));
+    expect(generate).toHaveBeenCalledWith({ session_id: "session", subtitles: [expect.objectContaining({ event_id: "event-1" })] });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("rejects empty final subtitles", async () => {

@@ -7,7 +7,11 @@ from app.providers.dashscope_provider import ProviderRuntimeError
 
 def test_meeting_minutes_generate_returns_markdown(monkeypatch) -> None:
     class MeetingMinutesProvider:
+        def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
+
         def generate_meeting_minutes(self, subtitles: list[dict[str, str]]) -> str:
+            assert self.session_id == "session-1"
             assert subtitles == [
                 {
                     "source_text": "We confirmed the next plan.",
@@ -24,6 +28,7 @@ def test_meeting_minutes_generate_returns_markdown(monkeypatch) -> None:
     response = client.post(
         "/api/meeting-minutes/generate",
         json={
+            "session_id": "session-1",
             "subtitles": [
                 {
                     "event_id": "session-1",

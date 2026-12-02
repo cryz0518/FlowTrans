@@ -25,7 +25,7 @@ function translationText(item: SubtitleEvent) {
   if (item.translated_text.trim()) {
     return item.translated_text;
   }
-  return "翻译中...";
+  return item.translation_pending === false ? "翻译失败" : "翻译中...";
 }
 
 export function SubtitlePanel({ subtitles }: Props) {

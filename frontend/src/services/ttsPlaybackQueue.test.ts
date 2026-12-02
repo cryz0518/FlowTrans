@@ -96,6 +96,10 @@ describe("TtsPlaybackQueue", () => {
 
   it("reports playback activity while audio is playing", async () => {
     const playbackControl: { release: (() => void) | null } = { release: null };
+    let finishSynthesis!: (audio: TtsAudioResult) => void;
+    const synthesis = new Promise<TtsAudioResult>((resolve) => {
+      finishSynthesis = resolve;
+    });
     const onPlaybackActiveChange = vi.fn();
     const playAudio = vi.fn(
       () =>
@@ -104,12 +108,14 @@ describe("TtsPlaybackQueue", () => {
         }),
     );
     const queue = new TtsPlaybackQueue({
-      synthesizeTts: vi.fn(async (text: string) => makeAudioResult(text)),
+      synthesizeTts: vi.fn(() => synthesis),
       playAudio,
       onPlaybackActiveChange,
     });
 
     queue.enqueue("event-1", "first subtitle");
+    expect(onPlaybackActiveChange).not.toHaveBeenCalled();
+    finishSynthesis(makeAudioResult("first subtitle"));
     await vi.waitFor(() => expect(onPlaybackActiveChange).toHaveBeenCalledWith(true));
     await vi.waitFor(() => expect(playAudio).toHaveBeenCalledOnce());
 

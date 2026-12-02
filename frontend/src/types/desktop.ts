@@ -1,3 +1,5 @@
+import type { SubtitleEvent } from "./events";
+
 export type FloatingSubtitleItem = {
   eventId: string;
   displayKey: string;
@@ -17,6 +19,7 @@ export type FloatingControlState = {
 export type FloatingControlCommand = "start" | "stop" | { type: "tts"; enabled: boolean };
 
 export type FlowTransDesktopApi = {
+  backendUrl?: string;
   openFloatingWindow: () => Promise<void>;
   closeFloatingWindow: () => Promise<void>;
   sendFloatingSubtitles: (snapshot: FloatingSubtitleSnapshot) => Promise<void>;
@@ -27,9 +30,25 @@ export type FlowTransDesktopApi = {
   onFloatingControlCommand: (listener: (command: FloatingControlCommand) => void) => () => void;
 };
 
+export type DesktopBackendResponse = {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: ArrayBuffer;
+};
+
+type FlowTransBackendApi = {
+  synthesizeTts: (body: { text: string; session_id?: string }) => Promise<DesktopBackendResponse>;
+  generateMeetingMinutes: (body: {
+    session_id?: string;
+    subtitles: Pick<SubtitleEvent, "event_id" | "event_type" | "source_text" | "translated_text">[];
+  }) => Promise<DesktopBackendResponse>;
+};
+
 declare global {
   interface Window {
     flowtransDesktop?: FlowTransDesktopApi;
+    flowtransBackend?: FlowTransBackendApi;
   }
 }
 

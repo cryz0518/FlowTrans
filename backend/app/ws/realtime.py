@@ -1,13 +1,15 @@
-import inspect
-import logging
 import asyncio
+import inspect
+from time import perf_counter
 
+from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from app.core.config import get_settings
+from app.core.telemetry import elapsed_ms, record_event
 from app.models.events import AudioChunkIn
-from app.providers.dashscope_asr import DashScopeAsrSessionError
+from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError
 from app.providers.dashscope_provider import MissingDashScopeApiKey, ProviderRuntimeError
 from app.providers.factory import create_provider
 from app.services.audio_ingest import AudioIngestService
@@ -15,20 +17,41 @@ from app.services.session_store import SessionStore
 from app.services.subtitle_pipeline import SubtitlePipeline
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
+FINISH_TIMEOUT_SECONDS = 5
+FINAL_TRANSLATION_WORKERS = 2
+FINAL_TRANSLATION_BACKLOG = 32
 
 
-def _subtitle_event_from_result(session_id: str, sequence: int, result) -> dict:
-    event_type = "final" if result.is_final else "partial"
+def _subtitle_event(
+    session_id: str, sequence: int, source_text: str, translated_text: str, *, is_final: bool, reason: str | None = None
+) -> dict:
     return {
         "event_id": f"{session_id}-asr-{sequence}",
         "session_id": session_id,
-        "event_type": event_type,
-        "source_text": result.source_text,
-        "translated_text": result.translated_text,
+        "event_type": "final" if is_final else "partial",
+        "source_text": source_text,
+        "translated_text": translated_text,
         "replaces_event_id": None,
-        "reason": getattr(result, "reason", None),
+        "reason": reason,
     }
+
+
+async def _send_subtitles(websocket: WebSocket, events: list[dict], *, first: bool) -> None:
+    started = perf_counter()
+    await websocket.send_json({"type": "subtitle_events", "events": events})
+    for event in events:
+        if first or event["event_type"] == "final":
+            record_event(
+                "realtime_subtitle_sent",
+                session_id=event["session_id"],
+                event_id=event["event_id"],
+                subtitle_type=event["event_type"],
+                translation_pending=event.get("translation_pending", False),
+                first=first,
+                duration_ms=elapsed_ms(started),
+                outcome="ok",
+            )
+        first = False
 
 
 async def _stream_transcripts(websocket: WebSocket, provider, session_id: str) -> None:
@@ -36,54 +59,207 @@ async def _stream_transcripts(websocket: WebSocket, provider, session_id: str) -
     while True:
         result = await provider.receive_transcript_translation()
         if result is None:
-            await asyncio.sleep(0.05)
+            if getattr(provider, "asr_finished", False):
+                return
+            # A connected ASR session already waits on its socket for transcripts.
+            if not getattr(provider, "asr_connected", False):
+                await asyncio.sleep(0.05)
             continue
         try:
-            await websocket.send_json(
-                {
-                    "type": "subtitle_events",
-                    "events": [_subtitle_event_from_result(session_id, sequence, result)],
-                }
+            event = _subtitle_event(
+                session_id, sequence, result.source_text, result.translated_text,
+                is_final=result.is_final, reason=getattr(result, "reason", None),
             )
+            await _send_subtitles(websocket, [event], first=sequence == 0)
         except WebSocketDisconnect:
-            logger.info("Realtime transcript stream stopped after client disconnect")
             return
         sequence += 1
+
+
+async def _stream_recognized_subtitles(
+    websocket: WebSocket, provider, session_id: str, finishing: asyncio.Event
+) -> None:
+    finals: asyncio.Queue[tuple[dict, AsrTranscript, float]] = asyncio.Queue(maxsize=FINAL_TRANSLATION_BACKLOG)
+    partial_ready = asyncio.Event()
+    latest_partial: tuple[dict, AsrTranscript] | None = None
+    translated_partial: tuple[str | None, str, str] = (None, "", "")
+
+    async def translate(event: dict, transcript: AsrTranscript, previous_source: str = "") -> tuple[str | None, str | None]:
+        try:
+            text = await provider.translate_transcript(transcript, previous_source=previous_source)
+            reason = "根据完整语句修正翻译" if transcript.is_final else None
+            return text, reason
+        except ProviderRuntimeError as exc:
+            record_event(
+                "realtime_translation_failed",
+                session_id=session_id,
+                event_id=event["event_id"],
+                subtitle_type=event["event_type"],
+                outcome="error",
+                error_type=type(exc).__name__,
+            )
+            return "", "翻译失败"
+
+    async def send_translation(event: dict, text: str, reason: str | None, *, translated_event_id: str) -> None:
+        revision = {
+            **event,
+            "event_id": f"{translated_event_id}-translation",
+            "event_type": "revision",
+            "source_text": "",
+            "translated_text": text,
+            "replaces_event_id": event["event_id"],
+            "translation_pending": False,
+            "reason": reason,
+        }
+        await _send_subtitles(websocket, [revision], first=False)
+
+    async def translate_finals() -> None:
+        while True:
+            event, transcript, recognized_at = await finals.get()
+            try:
+                text, reason = await translate(event, transcript)
+                await send_translation(event, text or "", reason, translated_event_id=event["event_id"])
+                record_event(
+                    "realtime_final_translation_sent",
+                    session_id=session_id,
+                    replaces_event_id=event["event_id"],
+                    duration_ms=elapsed_ms(recognized_at),
+                    outcome="ok" if text else "error",
+                )
+            finally:
+                finals.task_done()
+
+    async def translate_partials() -> None:
+        nonlocal translated_partial
+        while True:
+            await partial_ready.wait()
+            partial_ready.clear()
+            if latest_partial is None or finishing.is_set():
+                continue
+            event, transcript = latest_partial
+            utterance_id, previous_source, previous_text = translated_partial
+            if utterance_id != event["utterance_id"] or not transcript.text.casefold().startswith(previous_source.casefold()):
+                previous_source = previous_text = ""
+
+            text, reason = await translate(event, transcript, previous_source)
+            if latest_partial is None or finishing.is_set():
+                continue
+            target, latest = latest_partial
+            if target["utterance_id"] != event["utterance_id"] or not latest.text.casefold().startswith(transcript.text.casefold()):
+                continue
+            if text:
+                translated_partial = (event["utterance_id"], transcript.text, text)
+            if target is event or text:
+                await send_translation(target, text or previous_text, reason, translated_event_id=event["event_id"])
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            partial_worker = group.create_task(translate_partials())
+            final_workers = [group.create_task(translate_finals()) for _ in range(FINAL_TRANSLATION_WORKERS)]
+            sequence = utterance = 0
+            try:
+                while True:
+                    transcript = await provider.receive_transcript()
+                    if transcript is None:
+                        if getattr(provider, "asr_finished", False):
+                            break
+                        if not getattr(provider, "asr_connected", False):
+                            await asyncio.sleep(0.05)
+                        continue
+                    if not transcript.is_final and finishing.is_set():
+                        continue
+
+                    recognized_at = perf_counter()
+                    utterance_id = f"asr:{transcript.item_id}" if transcript.item_id else f"local:{utterance}"
+                    cached_utterance, cached_source, cached_text = translated_partial
+                    carries_translation = (
+                        not transcript.is_final
+                        and utterance_id == cached_utterance
+                        and transcript.text.casefold().startswith(cached_source.casefold())
+                    )
+                    event = _subtitle_event(
+                        session_id, sequence, transcript.text, cached_text if carries_translation else "",
+                        is_final=transcript.is_final,
+                    )
+                    event.update(translation_pending=True, utterance_id=utterance_id)
+                    if transcript.is_final and latest_partial is not None and latest_partial[0]["utterance_id"] == utterance_id:
+                        latest_partial = None
+                    await _send_subtitles(websocket, [event], first=sequence == 0)
+                    sequence += 1
+                    if transcript.is_final:
+                        utterance += 1
+                        # Pause ASR reads if both workers and the bounded final queue are full.
+                        await finals.put((event, transcript, recognized_at))
+                    else:
+                        latest_partial = (event, transcript)
+                        partial_ready.set()
+                partial_worker.cancel()
+                await finals.join()
+            finally:
+                partial_worker.cancel()
+                for worker in final_workers:
+                    worker.cancel()
+    except* WebSocketDisconnect:
+        pass
+
+
+async def _receive_or_check_stream(websocket: WebSocket, stream_task: asyncio.Task | None):
+    if stream_task is None:
+        return await websocket.receive_json()
+
+    message_task = asyncio.create_task(websocket.receive_json())
+    try:
+        done, _ = await asyncio.wait((message_task, stream_task), return_when=asyncio.FIRST_COMPLETED)
+        if stream_task in done:
+            stream_task.result()
+            raise WebSocketDisconnect()
+        return message_task.result()
+    finally:
+        message_task.cancel()
+        with CancelScope(shield=True):
+            await asyncio.gather(message_task, return_exceptions=True)
 
 
 @router.websocket("/ws/realtime")
 async def realtime(websocket: WebSocket) -> None:
     await websocket.accept()
+    started = perf_counter()
     store = SessionStore()
     ingest = AudioIngestService(store)
     provider = None
     stream_task = None
-    stream_session_id = None
+    session_id = None
+    first_subtitle = True
+    finishing = asyncio.Event()
+    outcome = "disconnected"
     try:
         provider = create_provider(get_settings())
         pipeline = SubtitlePipeline(provider)
-    except MissingDashScopeApiKey as exc:
-        await websocket.send_json({"type": "error", "message": str(exc)})
-        return
-
-    try:
+        split_translation = hasattr(provider, "receive_transcript") and hasattr(provider, "translate_transcript")
+        streaming = hasattr(provider, "append_audio") and (split_translation or hasattr(provider, "receive_transcript_translation"))
         while True:
-            raw = await websocket.receive_json()
+            raw = await _receive_or_check_stream(websocket, stream_task)
+            if isinstance(raw, dict) and raw.get("type") == "finish":
+                finishing.set()
+                if stream_task is not None and hasattr(provider, "finish_audio"):
+                    async with asyncio.timeout(FINISH_TIMEOUT_SECONDS):
+                        await provider.finish_audio()
+                        await stream_task
+                await websocket.send_json({"type": "session_finished"})
+                outcome = "ok"
+                return
+
             try:
                 chunk = AudioChunkIn.model_validate(raw)
+                if session_id is not None and chunk.session_id != session_id:
+                    raise ValueError("session_id cannot change on a realtime connection")
                 accepted = ingest.accept_chunk(chunk)
-                logger.info(
-                    "Realtime audio chunk accepted: session_id=%s chunk_index=%s mime_type=%s bytes=%s",
-                    chunk.session_id,
-                    chunk.chunk_index,
-                    chunk.mime_type,
-                    accepted.byte_length,
-                )
-                if hasattr(provider, "append_audio") and hasattr(provider, "receive_transcript_translation"):
+                if session_id is None:
+                    session_id = chunk.session_id
+                    if hasattr(provider, "set_session_id"):
+                        provider.set_session_id(session_id)
+                if streaming:
                     await provider.append_audio(accepted.payload, chunk.mime_type)
-                    if stream_task is None:
-                        stream_session_id = chunk.session_id
-                        stream_task = asyncio.create_task(_stream_transcripts(websocket, provider, stream_session_id))
                     await websocket.send_json(
                         {
                             "type": "audio_chunk_accepted",
@@ -91,36 +267,62 @@ async def realtime(websocket: WebSocket) -> None:
                             "chunk_index": chunk.chunk_index,
                         }
                     )
-                    continue
+                    if stream_task is None:
+                        if split_translation:
+                            stream_task = asyncio.create_task(_stream_recognized_subtitles(websocket, provider, session_id, finishing))
+                        else:
+                            stream_task = asyncio.create_task(_stream_transcripts(websocket, provider, session_id))
                 else:
                     events = await pipeline.process_chunk(chunk, audio=accepted.payload)
-                    logger.info(
-                        "Realtime subtitle events produced: session_id=%s chunk_index=%s count=%s",
-                        chunk.session_id,
-                        chunk.chunk_index,
-                        len(events),
-                    )
-            except (ValidationError, ValueError, ProviderRuntimeError, DashScopeAsrSessionError) as exc:
-                logger.exception("Realtime chunk processing failed")
+                    await _send_subtitles(websocket, [event.model_dump() for event in events], first=first_subtitle)
+                    if events:
+                        first_subtitle = False
+            except ValidationError:
+                await websocket.send_json({"type": "error", "message": "Invalid audio chunk"})
+            except (ValueError, ProviderRuntimeError, DashScopeAsrSessionError) as exc:
+                record_event("realtime_chunk_error", session_id=session_id, outcome="error", error_type=type(exc).__name__)
                 await websocket.send_json({"type": "error", "message": str(exc)})
-                continue
-
-            await websocket.send_json(
-                {
-                    "type": "subtitle_events",
-                    "events": [event.model_dump() for event in events],
-                }
-            )
     except WebSocketDisconnect:
         return
+    except Exception as exc:
+        outcome = "error"
+        record_event(
+            "realtime_error",
+            session_id=session_id,
+            stage="finish" if finishing.is_set() else "session",
+            outcome=outcome,
+            error_type=type(exc).__name__,
+        )
+        if isinstance(exc, MissingDashScopeApiKey):
+            message = str(exc)
+        elif isinstance(exc, TimeoutError) and finishing.is_set():
+            message = "Timed out while waiting for final subtitles"
+        elif finishing.is_set():
+            message = "Could not finish realtime subtitles"
+        else:
+            message = "Realtime subtitle stream failed"
+        await websocket.send_json({"type": "error", "message": message})
+        await websocket.close(code=1011)
     finally:
-        if stream_task is not None:
-            stream_task.cancel()
+        with CancelScope(shield=True):
             try:
-                await stream_task
-            except asyncio.CancelledError:
-                pass
-        if provider is not None and hasattr(provider, "close"):
-            close_result = provider.close()
-            if inspect.isawaitable(close_result):
-                await close_result
+                if stream_task is not None:
+                    stream_task.cancel()
+                    await asyncio.gather(stream_task, return_exceptions=True)
+            finally:
+                try:
+                    if provider is not None and hasattr(provider, "close"):
+                        close_result = provider.close()
+                        if inspect.isawaitable(close_result):
+                            await close_result
+                finally:
+                    state = store.get_session(session_id) if session_id is not None else None
+                    record_event(
+                        "realtime_session",
+                        session_id=session_id,
+                        duration_ms=elapsed_ms(started),
+                        outcome=outcome,
+                        input_source=state.input_source if state else None,
+                        audio_bytes=state.audio_byte_count if state else 0,
+                        chunks=state.chunk_count if state else 0,
+                    )

@@ -1,12 +1,16 @@
+import asyncio
 import base64
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.main import create_app
-from app.providers.dashscope_asr import DashScopeAsrSessionError
-from app.ws.realtime import _stream_transcripts
+from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError
+from app.providers.dashscope_provider import DashScopeProvider, ProviderRuntimeError
+from app.providers.fake_provider import FakeProvider
+from app.ws.realtime import _stream_recognized_subtitles, _stream_transcripts
 
 
 def make_payload(chunk_index: int = 0) -> dict:
@@ -234,3 +238,302 @@ async def test_stream_transcripts_exits_when_client_disconnects() -> None:
             )()
 
     await _stream_transcripts(DisconnectingWebSocket(), StreamingProvider(), "session-a")
+
+
+def test_realtime_finish_drains_final_subtitles_and_closes_provider(monkeypatch) -> None:
+    class FinishingProvider:
+        def __init__(self) -> None:
+            self.finish_requested = asyncio.Event()
+            self.asr_finished = False
+            self.closed = False
+            self.final_sent = False
+            self.audio_chunks: list[bytes] = []
+            self.session_id = None
+
+        def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
+
+        async def append_audio(self, audio: bytes, mime_type: str) -> None:
+            self.audio_chunks.append(audio)
+
+        async def finish_audio(self) -> None:
+            self.finish_requested.set()
+
+        async def receive_transcript_translation(self):
+            await self.finish_requested.wait()
+            if self.final_sent:
+                self.asr_finished = True
+                return None
+            self.final_sent = True
+            return type("ProviderResult", (), {"source_text": "The last sentence", "translated_text": "最后一句", "is_final": True})()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    provider = FinishingProvider()
+    monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: provider)
+    with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+        websocket.send_json(make_payload(0))
+        websocket.send_json(make_payload(1))
+        websocket.send_json({"type": "finish"})
+        assert websocket.receive_json()["chunk_index"] == 0
+        assert websocket.receive_json()["chunk_index"] == 1
+        final = websocket.receive_json()["events"][0]
+        assert final["event_type"] == "final"
+        assert final["source_text"] == "The last sentence"
+        assert websocket.receive_json() == {"type": "session_finished"}
+
+    assert provider.session_id == "session-a"
+    assert provider.audio_chunks == [b"abc", b"abc"]
+    assert provider.closed
+
+
+def test_realtime_finish_without_audio_returns_terminal_message(monkeypatch) -> None:
+    monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: FakeProvider())
+    with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+        websocket.send_json({"type": "finish"})
+        assert websocket.receive_json() == {"type": "session_finished"}
+
+
+def test_realtime_reports_background_failure_without_waiting_for_more_audio(monkeypatch) -> None:
+    class FailingProvider:
+        closed = False
+
+        async def append_audio(self, audio: bytes, mime_type: str) -> None:
+            return None
+
+        async def receive_transcript_translation(self):
+            raise ProviderRuntimeError("private provider details")
+
+        async def close(self) -> None:
+            self.closed = True
+
+    provider = FailingProvider()
+    monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: provider)
+    with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+        websocket.send_json(make_payload())
+        assert websocket.receive_json()["type"] == "audio_chunk_accepted"
+        assert websocket.receive_json() == {"type": "error", "message": "Realtime subtitle stream failed"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            websocket.receive_json()
+        assert closed.value.code == 1011
+
+    assert provider.closed
+
+
+def test_realtime_finish_timeout_reports_error_without_confirming_completion(monkeypatch) -> None:
+    class StallingProvider:
+        closed = False
+
+        async def append_audio(self, audio: bytes, mime_type: str) -> None:
+            return None
+
+        async def finish_audio(self) -> None:
+            return None
+
+        async def receive_transcript_translation(self):
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    provider = StallingProvider()
+    monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: provider)
+    monkeypatch.setattr("app.ws.realtime.FINISH_TIMEOUT_SECONDS", 0.02)
+    with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+        websocket.send_json(make_payload())
+        assert websocket.receive_json()["type"] == "audio_chunk_accepted"
+        websocket.send_json({"type": "finish"})
+        assert websocket.receive_json() == {"type": "error", "message": "Timed out while waiting for final subtitles"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            websocket.receive_json()
+        assert closed.value.code == 1011
+
+    assert provider.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("connected", "expected_sleeps"), [(True, []), (False, [0.05])])
+async def test_asr_only_backs_off_when_disconnected(monkeypatch, connected, expected_sleeps) -> None:
+    class StreamingProvider:
+        asr_connected = connected
+        asr_finished = False
+        receive_count = 0
+
+        async def receive_transcript_translation(self):
+            self.receive_count += 1
+            self.asr_finished = self.receive_count == 2
+            return None
+
+    sleeps = []
+
+    async def track_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.ws.realtime.asyncio.sleep", track_sleep)
+    await _stream_transcripts(None, StreamingProvider(), "session-a")
+    assert sleeps == expected_sleeps
+
+
+class ControlledTranslations:
+    asr_connected = True
+    asr_finished = False
+
+    def __init__(self) -> None:
+        self.transcripts: asyncio.Queue[AsrTranscript | None] = asyncio.Queue()
+        self.started: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self.replies: dict[str, asyncio.Future[str]] = {}
+
+    async def receive_transcript(self) -> AsrTranscript | None:
+        transcript = await self.transcripts.get()
+        self.asr_finished = transcript is None
+        return transcript
+
+    async def translate_transcript(self, transcript: AsrTranscript, *, previous_source: str = "") -> str:
+        reply = asyncio.get_running_loop().create_future()
+        self.replies[transcript.text] = reply
+        self.started.put_nowait((transcript.text, previous_source))
+        return await reply
+
+    async def next_request(self) -> tuple[str, str]:
+        return await asyncio.wait_for(self.started.get(), 1)
+
+
+class CapturingSubtitleSocket:
+    def __init__(self) -> None:
+        self.events: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def send_json(self, message: dict) -> None:
+        self.events.put_nowait(message["events"][0])
+
+    async def next_event(self) -> dict:
+        return await asyncio.wait_for(self.events.get(), 1)
+
+
+@pytest.mark.asyncio
+async def test_slow_partial_and_final_do_not_block_later_subtitles() -> None:
+    provider = ControlledTranslations()
+    socket = CapturingSubtitleSocket()
+    finishing = asyncio.Event()
+    stream = asyncio.create_task(_stream_recognized_subtitles(socket, provider, "session-a", finishing))
+    try:
+        provider.transcripts.put_nowait(AsrTranscript("A slow draft", False, "first"))
+        draft = await socket.next_event()
+        assert draft["translated_text"] == ""
+        assert await provider.next_request() == ("A slow draft", "")
+
+        provider.transcripts.put_nowait(AsrTranscript("The first final", True, "first"))
+        first = await socket.next_event()
+        assert first["translation_pending"] is True
+        assert await provider.next_request() == ("The first final", "")
+
+        provider.transcripts.put_nowait(AsrTranscript("The second final", True, "second"))
+        second = await socket.next_event()
+        assert second["source_text"] == "The second final"
+        assert await provider.next_request() == ("The second final", "")
+        provider.replies["The second final"].set_result("第二句")
+        second_translation = await socket.next_event()
+        assert second_translation["replaces_event_id"] == second["event_id"]
+        assert second_translation["translated_text"] == "第二句"
+        assert not provider.replies["The first final"].done()
+
+        provider.replies["A slow draft"].set_result("过期草稿")
+        finishing.set()
+        provider.transcripts.put_nowait(None)
+        await asyncio.sleep(0)
+        assert not stream.done()
+
+        provider.replies["The first final"].set_exception(ProviderRuntimeError("private provider details"))
+        first_translation = await socket.next_event()
+        assert first_translation["replaces_event_id"] == first["event_id"]
+        assert first_translation["translated_text"] == ""
+        assert first_translation["translation_pending"] is False
+        assert first_translation["reason"] == "翻译失败"
+        await asyncio.wait_for(stream, 1)
+        assert socket.events.empty()
+    finally:
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_partial_translation_coalesces_and_can_update_current_turn() -> None:
+    provider = ControlledTranslations()
+    socket = CapturingSubtitleSocket()
+    stream = asyncio.create_task(_stream_recognized_subtitles(socket, provider, "session-a", asyncio.Event()))
+    try:
+        provider.transcripts.put_nowait(AsrTranscript("Here is", False, "current"))
+        await socket.next_event()
+        assert await provider.next_request() == ("Here is", "")
+
+        provider.transcripts.put_nowait(AsrTranscript("Here is some", False, "current"))
+        provider.transcripts.put_nowait(AsrTranscript("Here is some more text", False, "current"))
+        await socket.next_event()
+        latest = await socket.next_event()
+        provider.replies["Here is"].set_result("这里是")
+        approximation = await socket.next_event()
+        assert approximation["replaces_event_id"] == latest["event_id"]
+        assert approximation["translated_text"] == "这里是"
+        assert await provider.next_request() == ("Here is some more text", "Here is")
+
+        provider.transcripts.put_nowait(AsrTranscript("Here is a new sentence", False, "new"))
+        new_sentence = await socket.next_event()
+        assert new_sentence["translated_text"] == ""
+        provider.replies["Here is some more text"].set_result("一些更多文字")
+        assert await provider.next_request() == ("Here is a new sentence", "")
+        provider.replies["Here is a new sentence"].set_result("这是新的一句")
+        new_translation = await socket.next_event()
+        assert new_translation["replaces_event_id"] == new_sentence["event_id"]
+        assert new_translation["translated_text"] == "这是新的一句"
+    finally:
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
+
+
+def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypatch) -> None:
+    class FinishingAsr:
+        connected = True
+        finished = False
+        closed = False
+
+        def __init__(self) -> None:
+            self.transcripts: asyncio.Queue[AsrTranscript | None] = asyncio.Queue()
+
+        async def append_audio(self, audio: bytes, mime_type: str) -> None:
+            pass
+
+        async def finish(self) -> None:
+            self.transcripts.put_nowait(AsrTranscript("On the way out", True, "last"))
+            self.transcripts.put_nowait(None)
+
+        async def receive_transcript(self) -> AsrTranscript | None:
+            transcript = await self.transcripts.get()
+            self.finished = transcript is None
+            return transcript
+
+        async def close(self) -> None:
+            self.closed = True
+
+    def translate(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://example.invalid/translate"
+        return httpx.Response(200, json={"output": {"text": "临走时"}})
+
+    asr = FinishingAsr()
+    with httpx.Client(transport=httpx.MockTransport(translate)) as http_client:
+        provider = DashScopeProvider(
+            "test-key", http_client=http_client, asr_session=asr, text_endpoint="https://example.invalid/translate"
+        )
+        monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: provider)
+        with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+            websocket.send_json(make_payload())
+            assert websocket.receive_json()["type"] == "audio_chunk_accepted"
+            websocket.send_json({"type": "finish"})
+            final = websocket.receive_json()["events"][0]
+            revision = websocket.receive_json()["events"][0]
+            assert final["source_text"] == "On the way out"
+            assert final["translation_pending"] is True
+            assert revision["replaces_event_id"] == final["event_id"]
+            assert revision["translated_text"] == "临走时"
+            assert websocket.receive_json() == {"type": "session_finished"}
+
+    assert asr.closed

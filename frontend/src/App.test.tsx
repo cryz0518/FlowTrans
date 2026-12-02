@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { generateMeetingMinutes } from "./services/meetingMinutesClient";
 import type { FlowTransDesktopApi } from "./types/desktop";
+import type { RealtimeMessage, SubtitleEvent } from "./types/events";
 
 vi.mock("./services/meetingMinutesClient", () => ({
   generateMeetingMinutes: vi.fn(async () => "# 会议纪要\n\n## 要点摘要\n- 已生成"),
@@ -24,7 +25,11 @@ function createDesktopApiMock(overrides: Partial<FlowTransDesktopApi> = {}): Flo
 }
 
 function installAudioMocks() {
-  const processor = { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null };
+  const processor = {
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    onaudioprocess: null as ((event: AudioProcessingEvent) => void) | null,
+  };
   const source = { connect: vi.fn(), disconnect: vi.fn() };
   const stream = {
     getTracks: () => [{ stop: vi.fn() }],
@@ -47,6 +52,28 @@ function installAudioMocks() {
       getDisplayMedia: vi.fn().mockResolvedValue(stream),
     },
   });
+  return processor;
+}
+
+function installRealtimeMocks() {
+  const sockets: MockSocket[] = [];
+  class MockSocket {
+    static OPEN = 1;
+    readyState = MockSocket.OPEN;
+    send = vi.fn<[string], void>();
+    close = vi.fn();
+    onmessage: ((event: MessageEvent) => void) | null = null;
+
+    constructor() {
+      sockets.push(this);
+    }
+
+    receive(message: RealtimeMessage) {
+      this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(message) }));
+    }
+  }
+  vi.stubGlobal("WebSocket", MockSocket);
+  return sockets;
 }
 
 describe("App", () => {
@@ -55,6 +82,7 @@ describe("App", () => {
     vi.useRealTimers();
     localStorage.clear();
     delete window.flowtransDesktop;
+    vi.mocked(generateMeetingMinutes).mockClear();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -86,6 +114,7 @@ describe("App", () => {
 
   it("syncs realtime control state and handles floating window start and stop commands", async () => {
     installAudioMocks();
+    const sockets = installRealtimeMocks();
     let commandListener: ((command: "start" | "stop") => void) | undefined;
     const sendFloatingControlState = vi.fn(async () => undefined);
     window.flowtransDesktop = createDesktopApiMock({
@@ -104,8 +133,9 @@ describe("App", () => {
     });
     expect(sendFloatingControlState).toHaveBeenLastCalledWith({ isRunning: true, ttsEnabled: false });
 
-    act(() => {
+    await act(async () => {
       commandListener?.("stop");
+      sockets[0].receive({ type: "session_finished" });
     });
     expect(sendFloatingControlState).toHaveBeenLastCalledWith({ isRunning: false, ttsEnabled: false });
   });
@@ -149,38 +179,62 @@ describe("App", () => {
 
   it("asks to generate meeting minutes after stopping and switches to the minutes view", async () => {
     installAudioMocks();
+    const sockets = installRealtimeMocks();
     vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<App />);
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "开始" }));
     });
-    act(() => {
+    await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "停止" }));
+      sockets[0].receive({ type: "session_finished" });
     });
 
     expect(window.confirm).toHaveBeenCalledWith("是否要生成会议纪要？");
     expect(screen.getByRole("heading", { name: "会议纪要" })).toBeInTheDocument();
   });
 
-  it("renders AI generated meeting minutes after generation finishes", async () => {
-    vi.useFakeTimers();
-    installAudioMocks();
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("drains remaining audio and includes the final subtitle in the meeting minutes", async () => {
+    const processor = installAudioMocks();
+    const sockets = installRealtimeMocks();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<App />);
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "开始" }));
     });
     act(() => {
+      processor.onaudioprocess?.({
+        inputBuffer: { numberOfChannels: 1, getChannelData: () => new Float32Array(1200) },
+      } as unknown as AudioProcessingEvent);
+      fireEvent.click(screen.getByRole("button", { name: "停止" }));
       fireEvent.click(screen.getByRole("button", { name: "停止" }));
     });
+    const socket = sockets[0];
+    const sent = socket.send.mock.calls.map(([message]) => JSON.parse(message));
+    expect(sent).toEqual([
+      expect.objectContaining({ session_id: expect.stringMatching(/^[\da-f-]{36}$/), chunk_index: 0, payload_b64: expect.any(String) }),
+      { type: "finish" },
+    ]);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(socket.close).not.toHaveBeenCalled();
+    const subtitle: SubtitleEvent = {
+      event_id: "tail",
+      session_id: sent[0].session_id,
+      event_type: "final",
+      source_text: "Last sentence",
+      translated_text: "最后一句",
+      replaces_event_id: null,
+      reason: null,
+    };
     await act(async () => {
-      vi.runAllTimers();
-      await Promise.resolve();
+      socket.receive({ type: "subtitle_events", events: [subtitle] });
+      socket.receive({ type: "session_finished" });
     });
 
-    expect(generateMeetingMinutes).toHaveBeenCalled();
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(generateMeetingMinutes).toHaveBeenCalledWith([subtitle], { sessionId: subtitle.session_id });
     expect(screen.getByText(/已生成/)).toBeInTheDocument();
     expect(screen.getByRole("complementary", { name: "历史会议纪要" })).toHaveTextContent("会议纪要");
   });

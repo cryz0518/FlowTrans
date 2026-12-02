@@ -1,4 +1,8 @@
 .worktrees/
+.env
+.logs/
+flowtrans.jsonl
+flowtrans.jsonl.[0-9]
 __pycache__/
 .pytest_cache/
 *.egg-info/

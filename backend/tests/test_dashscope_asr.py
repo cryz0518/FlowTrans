@@ -105,6 +105,13 @@ async def test_asr_session_appends_audio_chunk_and_parses_partial() -> None:
                 "type": "conversation.item.input_audio_transcription.text",
                 "text": "Welcome",
                 "stash": " to",
+                "item_id": "first",
+            },
+            {
+                "type": "conversation.item.input_audio_transcription.text",
+                "text": "Welcome",
+                "stash": " to",
+                "item_id": "second",
             },
         ]
     )
@@ -120,7 +127,8 @@ async def test_asr_session_appends_audio_chunk_and_parses_partial() -> None:
         "type": "input_audio_buffer.append",
         "audio": base64.b64encode(b"abc").decode("ascii"),
     }
-    assert transcript == AsrTranscript(text="Welcome to", is_final=False)
+    assert transcript == AsrTranscript(text="Welcome to", is_final=False, item_id="first")
+    assert await session.receive_transcript() == AsrTranscript(text="Welcome to", is_final=False, item_id="second")
 
 
 @pytest.mark.asyncio
@@ -220,6 +228,43 @@ async def test_asr_session_receives_transcript_separately() -> None:
 
 
 @pytest.mark.asyncio
+async def test_asr_finish_drains_final_transcript_and_records_submitted_audio(monkeypatch) -> None:
+    events: list[dict] = []
+    monkeypatch.setattr("app.providers.dashscope_asr.record_event", lambda name, **fields: events.append(fields))
+    websocket = FakeAsrWebSocket(
+        messages=[
+            {"type": "session.created", "session": {"id": "upstream-session"}},
+            {"type": "conversation.item.input_audio_transcription.failed", "error": {"message": "Private error"}},
+            {"type": "conversation.item.input_audio_transcription.completed", "transcript": "Meeting content"},
+            {"type": "session.finished"},
+        ]
+    )
+    session = DashScopeAsrSession(api_key="test-key", model="qwen3-asr-flash-realtime", connect=FakeConnector(websocket))
+    session.session_id = "local-session"
+    await session.append_audio(bytes(3200), "audio/pcm;rate=16000;channels=1")
+    await session.finish()
+
+    assert websocket.sent[-1]["type"] == "session.finish"
+    assert websocket.sent[-1]["event_id"]
+    assert not session.finished
+    assert await session.receive_transcript() == AsrTranscript(text="Meeting content", is_final=True)
+    assert await session.receive_transcript() is None
+    assert session.finished
+    await session.close()
+    await session.close()
+
+    failed_event, transcript_event, usage_event = events
+    assert failed_event["error_type"] == "ASRTranscriptionFailed"
+    assert transcript_event["is_final"] is True
+    assert "Meeting content" not in str(events) and "Private error" not in str(events)
+    assert usage_event["session_id"] == "local-session"
+    assert usage_event["provider_session_id"] == "upstream-session"
+    assert usage_event["outcome"] == "ok"
+    assert usage_event["usage"] == {"submitted_audio_ms": 100}
+    assert usage_event["usage_source"] == "estimate"
+
+
+@pytest.mark.asyncio
 async def test_asr_session_returns_none_when_receive_runs_after_close() -> None:
     websocket = FakeAsrWebSocket(
         messages=[
@@ -303,6 +348,7 @@ async def test_asr_session_parses_final_transcript() -> None:
             {
                 "type": "conversation.item.input_audio_transcription.completed",
                 "transcript": "Welcome to FlowTrans.",
+                "item_id": "first",
             },
         ]
     )
@@ -314,7 +360,7 @@ async def test_asr_session_parses_final_transcript() -> None:
 
     transcript = await session.send_audio(b"abc", mime_type="audio/pcm;rate=16000;channels=1")
 
-    assert transcript == AsrTranscript(text="Welcome to FlowTrans.", is_final=True)
+    assert transcript == AsrTranscript(text="Welcome to FlowTrans.", is_final=True, item_id="first")
 
 
 @pytest.mark.asyncio

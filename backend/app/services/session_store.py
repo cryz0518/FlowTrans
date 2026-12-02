@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from app.models.events import InputSource
 
@@ -9,7 +9,7 @@ class SessionState:
     input_source: InputSource
     last_chunk_index: int = -1
     chunk_count: int = 0
-    audio_bytes: list[bytes] = field(default_factory=list)
+    audio_byte_count: int = 0
 
 
 class SessionStore:
@@ -35,12 +35,12 @@ class SessionStore:
         session_id: str,
         input_source: InputSource,
         chunk_index: int,
-        payload: bytes,
+        byte_length: int,
     ) -> SessionState:
         session = self.get_or_create(session_id, input_source)
         if chunk_index <= session.last_chunk_index:
             raise ValueError("chunk_index must increase")
         session.last_chunk_index = chunk_index
         session.chunk_count += 1
-        session.audio_bytes.append(payload)
+        session.audio_byte_count += byte_length
         return session

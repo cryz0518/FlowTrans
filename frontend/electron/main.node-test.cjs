@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const Module = require("node:module");
 const test = require("node:test");
 
-function loadMainWithElectronStub() {
+function loadMainWithElectronStub(backendConfig) {
   const windows = [];
   const ipcHandlers = new Map();
   class BrowserWindowStub {
@@ -11,6 +11,7 @@ function loadMainWithElectronStub() {
       this.loadedUrl = null;
       this.handlers = new Map();
       this.webContents = {
+        mainFrame: { url: "" },
         sentMessages: [],
         openDevTools() {},
         on() {},
@@ -23,6 +24,7 @@ function loadMainWithElectronStub() {
 
     loadURL(url) {
       this.loadedUrl = url;
+      this.webContents.mainFrame.url = url;
     }
 
     on(event, handler) {
@@ -74,6 +76,9 @@ function loadMainWithElectronStub() {
   Module._load = function patchedLoad(request, parent, isMain) {
     if (request === "electron") {
       return electronStub;
+    }
+    if (request === "./backendConfig.cjs" && backendConfig) {
+      return backendConfig;
     }
     return originalLoad.call(this, request, parent, isMain);
   };
@@ -143,4 +148,48 @@ test("configureFloatingWindowIpc forwards control state and commands between win
   assert.deepEqual(mainWindow.webContents.sentMessages, [
     { channel: "floating:control-command", payload: "stop" },
   ]);
+});
+
+test("backend IPC accepts only the packaged main frame and preserves HTTP responses", async (t) => {
+  const backendUrl = "http://127.0.0.1:8123";
+  const { main, ipcHandlers } = loadMainWithElectronStub({ backendUrl, isDev: false });
+  main.configureBackendIpc();
+  const mainWindow = main.createMainWindow();
+  const floatingWindow = main.createFloatingWindow();
+  const synthesize = ipcHandlers.get("backend:tts");
+  const summarize = ipcHandlers.get("backend:meeting-minutes");
+  const fetchMock = t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.pathname === "/api/tts/synthesize") {
+      return new Response(new Uint8Array([1, 2, 3]), {
+        headers: { "Content-Type": "audio/mpeg", "X-Audio-Format": "mp3", "X-Sample-Rate": "24000" },
+      });
+    }
+    return Response.json({ detail: "Provider unavailable" }, { status: 502 });
+  });
+
+  const sender = mainWindow.webContents;
+  const body = { text: "字幕", session_id: "session-a" };
+  await assert.rejects(
+    synthesize({ sender: floatingWindow.webContents, senderFrame: floatingWindow.webContents.mainFrame }, body),
+    /Untrusted/,
+  );
+  await assert.rejects(synthesize({ sender, senderFrame: { url: sender.mainFrame.url } }, body), /Untrusted/);
+  assert.equal(fetchMock.mock.callCount(), 0);
+
+  const event = { sender, senderFrame: sender.mainFrame };
+  const audio = await synthesize(event, body);
+  assert.equal(audio.status, 200);
+  assert.deepEqual(new Uint8Array(audio.body), new Uint8Array([1, 2, 3]));
+  assert.equal(audio.headers["x-sample-rate"], "24000");
+  const result = await summarize(event, { subtitles: [] });
+  assert.equal(result.status, 502);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(result.body)), { detail: "Provider unavailable" });
+  const [[ttsUrl, ttsOptions], [minutesUrl]] = fetchMock.mock.calls.map((call) => call.arguments);
+  assert.equal(ttsUrl.origin, backendUrl);
+  assert.equal(minutesUrl.origin, backendUrl);
+  assert.equal(ttsUrl.pathname, "/api/tts/synthesize");
+  assert.equal(minutesUrl.pathname, "/api/meeting-minutes/generate");
+  assert.equal(ttsOptions.method, "POST");
+  assert.equal(ttsOptions.redirect, "error");
+  assert.deepEqual(JSON.parse(ttsOptions.body), body);
 });

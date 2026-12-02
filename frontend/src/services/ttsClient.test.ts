@@ -23,6 +23,7 @@ describe("synthesizeTts", () => {
 
     const result = await synthesizeTts("欢迎使用 FlowTrans。", {
       apiBaseUrl: "http://127.0.0.1:8000",
+      sessionId: "session-a",
     });
 
     expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:8000/api/tts/synthesize", {
@@ -30,7 +31,7 @@ describe("synthesizeTts", () => {
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ text: "欢迎使用 FlowTrans。" }),
+      body: JSON.stringify({ text: "欢迎使用 FlowTrans。", session_id: "session-a" }),
     });
     expect(result.audio.type).toBe("audio/mpeg");
     expect(result.audio.size).toBeGreaterThan(0);
@@ -39,19 +40,25 @@ describe("synthesizeTts", () => {
     expect(result.sampleRate).toBe(24000);
   });
 
-  it("uses the backend API host when running from an Electron file page", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(new Blob(["audio-bytes"], { type: "audio/mpeg" }), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      }),
-    );
+  it("synthesizes packaged Electron subtitles through IPC with audio metadata", async () => {
+    const synthesize = vi.fn(async () => ({
+      status: 200,
+      statusText: "OK",
+      headers: { "Content-Type": "audio/mpeg", "X-Audio-Format": "mp3", "X-Sample-Rate": "24000" },
+      body: new Uint8Array([1, 2, 3]).buffer,
+    }));
+    const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("flowtransBackend", { synthesizeTts: synthesize });
     vi.stubGlobal("location", new URL("file:///D:/code/FlowTrans/frontend/dist/index.html"));
 
-    await synthesizeTts("translated subtitle");
+    const audio = await synthesizeTts("translated subtitle", { sessionId: "session-a" });
 
-    expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:8000/api/tts/synthesize", expect.any(Object));
+    expect(synthesize).toHaveBeenCalledWith({ text: "translated subtitle", session_id: "session-a" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(audio.audio.size).toBe(3);
+    expect(audio.format).toBe("mp3");
+    expect(audio.sampleRate).toBe(24000);
   });
 
   it("rejects blank text without sending a request", async () => {

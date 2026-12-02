@@ -22,7 +22,7 @@ class AudioIngestService:
             session_id=chunk.session_id,
             input_source=chunk.input_source,
             chunk_index=chunk.chunk_index,
-            payload=payload,
+            byte_length=len(payload),
         )
         return AcceptedAudioChunk(
             session_id=chunk.session_id,

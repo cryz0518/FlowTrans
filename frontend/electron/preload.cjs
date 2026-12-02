@@ -1,6 +1,9 @@
 const { contextBridge, ipcRenderer } = require("electron");
+const backendUrlArgument = "--flowtrans-backend-url=";
+const backendUrl = process.argv.findLast((argument) => argument.startsWith(backendUrlArgument))?.slice(backendUrlArgument.length);
 
 contextBridge.exposeInMainWorld("flowtransDesktop", {
+  backendUrl,
   openFloatingWindow: () => ipcRenderer.invoke("floating:open"),
   closeFloatingWindow: () => ipcRenderer.invoke("floating:close"),
   sendFloatingSubtitles: (snapshot) => ipcRenderer.invoke("floating:subtitles", snapshot),
@@ -21,4 +24,9 @@ contextBridge.exposeInMainWorld("flowtransDesktop", {
     ipcRenderer.on("floating:control-command", handler);
     return () => ipcRenderer.off("floating:control-command", handler);
   },
+});
+
+contextBridge.exposeInMainWorld("flowtransBackend", {
+  synthesizeTts: (body) => ipcRenderer.invoke("backend:tts", body),
+  generateMeetingMinutes: (body) => ipcRenderer.invoke("backend:meeting-minutes", body),
 });

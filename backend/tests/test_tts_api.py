@@ -7,8 +7,12 @@ from app.providers.dashscope_provider import DashScopeTtsResult, ProviderRuntime
 
 def test_tts_synthesize_returns_audio(monkeypatch) -> None:
     class TtsProvider:
+        def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
+
         def synthesize_speech(self, text: str) -> DashScopeTtsResult:
             assert text == "欢迎使用 FlowTrans。"
+            assert self.session_id == "session-1"
             return DashScopeTtsResult(
                 audio=b"audio-bytes",
                 mime_type="audio/mpeg",
@@ -21,7 +25,7 @@ def test_tts_synthesize_returns_audio(monkeypatch) -> None:
     get_settings.cache_clear()
     client = TestClient(create_app())
 
-    response = client.post("/api/tts/synthesize", json={"text": "欢迎使用 FlowTrans。"})
+    response = client.post("/api/tts/synthesize", json={"text": "欢迎使用 FlowTrans。", "session_id": "session-1"})
 
     assert response.status_code == 200
     assert response.content == b"audio-bytes"
