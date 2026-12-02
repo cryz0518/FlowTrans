@@ -9,6 +9,12 @@ contextBridge.exposeInMainWorld("flowtransDesktop", {
   sendFloatingSubtitles: (snapshot) => ipcRenderer.invoke("floating:subtitles", snapshot),
   sendFloatingControlState: (state) => ipcRenderer.invoke("floating:control-state", state),
   sendFloatingControlCommand: (command) => ipcRenderer.invoke("floating:control-command", command),
+  requestFloatingState: () => ipcRenderer.invoke("floating:sync"),
+  onFloatingWindowClosed: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on("floating:closed", handler);
+    return () => ipcRenderer.off("floating:closed", handler);
+  },
   onFloatingSubtitles: (listener) => {
     const handler = (_event, snapshot) => listener(snapshot);
     ipcRenderer.on("floating:subtitles", handler);

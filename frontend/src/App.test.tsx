@@ -91,7 +91,7 @@ describe("App", () => {
     render(<App />);
 
     expect(screen.getByRole("heading", { name: "FlowTrans" })).toBeInTheDocument();
-    expect(screen.getAllByRole("button")).toHaveLength(5);
+    expect(screen.getByRole("button", { name: "新建记录" })).toBeInTheDocument();
     expect(screen.getAllByRole("checkbox")).toHaveLength(1);
   });
 
@@ -110,6 +110,68 @@ describe("App", () => {
 
     expect(openFloatingWindow).toHaveBeenCalledOnce();
     expect(closeFloatingWindow).toHaveBeenCalledOnce();
+  });
+
+  it("unchecks the floating toggle when its window closes", () => {
+    let notifyClosed: (() => void) | undefined;
+    window.flowtransDesktop = createDesktopApiMock({
+      onFloatingWindowClosed: (listener) => {
+        notifyClosed = listener;
+        return vi.fn();
+      },
+    });
+    render(<App />);
+
+    const floatingToggle = screen.getByRole("checkbox", { name: "desktop-floating-translation" });
+    fireEvent.click(floatingToggle);
+    expect(floatingToggle).toBeChecked();
+    act(() => notifyClosed?.());
+    expect(floatingToggle).not.toBeChecked();
+  });
+
+  it("saves recordings, reopens and renames them, and starts with empty subtitles", async () => {
+    const processor = installAudioMocks();
+    const sockets = installRealtimeMocks();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const firstApp = render(<App />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始" })));
+    act(() => {
+      processor.onaudioprocess?.({
+        inputBuffer: { numberOfChannels: 1, getChannelData: () => new Float32Array(3200) },
+      } as unknown as AudioProcessingEvent);
+    });
+    const { session_id } = JSON.parse(sockets[0].send.mock.calls[0][0]);
+    await act(async () => {
+      sockets[0].receive({ type: "subtitle_events", events: [{
+        session_id, event_id: "original", event_type: "final", source_text: "Earlier meeting",
+        translated_text: "上次会议", replaces_event_id: null, reason: null,
+      }] });
+      fireEvent.click(screen.getByRole("button", { name: "停止" }));
+      sockets[0].receive({ type: "session_finished" });
+    });
+    expect(screen.getByText("Earlier meeting")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重命名 上次会议" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "记录名称" }), { target: { value: "我的会议" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建记录" }));
+    expect(screen.queryByText("Earlier meeting")).not.toBeInTheDocument();
+
+    firstApp.unmount();
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^我的会议\s/ }));
+    expect(screen.getByText("Earlier meeting")).toBeInTheDocument();
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始" })));
+    expect(screen.queryByText("Earlier meeting")).not.toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "停止" }));
+      sockets[1].receive({ type: "session_finished" });
+    });
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "删除 我的会议" }));
+    expect(screen.getByText("暂无翻译记录")).toBeInTheDocument();
+    expect(localStorage.getItem("flowtrans.translationHistory.v1")).toBe("[]");
   });
 
   it("syncs realtime control state and handles floating window start and stop commands", async () => {

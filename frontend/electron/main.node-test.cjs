@@ -150,6 +150,37 @@ test("configureFloatingWindowIpc forwards control state and commands between win
   ]);
 });
 
+test("floating window reports native and IPC closes to the main window", async () => {
+  const { main, ipcHandlers, windows } = loadMainWithElectronStub();
+  main.configureFloatingWindowIpc();
+  const mainWindow = main.createMainWindow();
+  const floating = main.createFloatingWindow();
+
+  floating.close();
+  await ipcHandlers.get("floating:open")();
+  assert.notEqual(windows[2], floating);
+  await ipcHandlers.get("floating:close")();
+
+  assert.deepEqual(mainWindow.webContents.sentMessages.map(({ channel }) => channel), ["floating:closed", "floating:closed"]);
+});
+
+test("floating renderer resync receives subtitle and control data already sent by the main window", async () => {
+  const { main, ipcHandlers } = loadMainWithElectronStub();
+  main.configureFloatingWindowIpc();
+  const snapshot = { current: null };
+  const state = { isRunning: true, ttsEnabled: true };
+  await ipcHandlers.get("floating:subtitles")({}, snapshot);
+  await ipcHandlers.get("floating:control-state")({}, state);
+
+  const sender = main.createFloatingWindow().webContents;
+  await ipcHandlers.get("floating:sync")({ sender, senderFrame: sender.mainFrame });
+
+  assert.deepEqual(sender.sentMessages, [
+    { channel: "floating:subtitles", payload: snapshot },
+    { channel: "floating:control-state", payload: state },
+  ]);
+});
+
 test("backend IPC accepts only the packaged main frame and preserves HTTP responses", async (t) => {
   const backendUrl = "http://127.0.0.1:8123";
   const { main, ipcHandlers } = loadMainWithElectronStub({ backendUrl, isDev: false });
@@ -184,12 +215,14 @@ test("backend IPC accepts only the packaged main frame and preserves HTTP respon
   const result = await summarize(event, { subtitles: [] });
   assert.equal(result.status, 502);
   assert.deepEqual(JSON.parse(new TextDecoder().decode(result.body)), { detail: "Provider unavailable" });
-  const [[ttsUrl, ttsOptions], [minutesUrl]] = fetchMock.mock.calls.map((call) => call.arguments);
+  const [[ttsUrl, ttsOptions], [minutesUrl, minutesOptions]] = fetchMock.mock.calls.map((call) => call.arguments);
   assert.equal(ttsUrl.origin, backendUrl);
   assert.equal(minutesUrl.origin, backendUrl);
   assert.equal(ttsUrl.pathname, "/api/tts/synthesize");
   assert.equal(minutesUrl.pathname, "/api/meeting-minutes/generate");
   assert.equal(ttsOptions.method, "POST");
   assert.equal(ttsOptions.redirect, "error");
+  assert(ttsOptions.signal instanceof AbortSignal);
+  assert.equal(minutesOptions.signal, undefined);
   assert.deepEqual(JSON.parse(ttsOptions.body), body);
 });

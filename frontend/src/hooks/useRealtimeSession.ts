@@ -10,6 +10,8 @@ type RealtimeSessionOptions = {
   ttsEnabled?: boolean;
 };
 
+const SPEECH_ORDER_GRACE_MS = 2500;
+
 function realtimeUrl() {
   const url = new URL("/ws/realtime", window.flowtransDesktop?.backendUrl ?? window.location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -27,25 +29,72 @@ export function useRealtimeSession(
   const [subtitles, setSubtitles] = useState<SubtitleEvent[]>([]);
   const subtitlesRef = useRef<SubtitleEvent[]>([]);
   const [ttsPlaybackActive, setTtsPlaybackActive] = useState(false);
+  const [ttsError, setTtsError] = useState<string | null>(null);
   const clientRef = useRef<RealtimeClient | null>(null);
-  const playbackQueueRef = useRef(new TtsPlaybackQueue({ onPlaybackActiveChange: setTtsPlaybackActive }));
+  const [playbackQueue] = useState(() => new TtsPlaybackQueue({
+    onPlaybackActiveChange: (active) => {
+      setTtsPlaybackActive(active);
+      if (active) setTtsError(null);
+    },
+    onError: setTtsError,
+  }));
   const ttsEnabledRef = useRef(ttsEnabled);
   const pendingSpeechRef = useRef(new Set<string>());
+  const speechWaitRef = useRef<{ eventId: string; timer: number } | null>(null);
   const finishingRef = useRef(false);
+
+  const clearSpeechWait = () => {
+    if (speechWaitRef.current) window.clearTimeout(speechWaitRef.current.timer);
+    speechWaitRef.current = null;
+  };
+
+  const clearSpeech = () => {
+    clearSpeechWait();
+    pendingSpeechRef.current.clear();
+    playbackQueue.clear();
+  };
 
   useEffect(() => {
     ttsEnabledRef.current = ttsEnabled;
     if (!ttsEnabled) {
-      pendingSpeechRef.current.clear();
-      playbackQueueRef.current.clear();
+      clearSpeech();
+      setTtsError(null);
     }
   }, [ttsEnabled]);
 
   useEffect(() => () => {
     clientRef.current?.close();
     clientRef.current = null;
-    playbackQueueRef.current.clear();
+    clearSpeech();
   }, []);
+
+  const queueReadySpeech = (subtitles: SubtitleEvent[], skipBlocked = false) => {
+    const pendingSpeech = pendingSpeechRef.current;
+    if (pendingSpeech.size === 0) return;
+    const candidates = subtitles.filter((item) => pendingSpeech.has(item.event_id));
+    const lastReady = candidates.reduce((last, item, index) => (
+      !item.translation_pending && item.translated_text.trim() ? index : last
+    ), -1);
+    for (const [index, item] of candidates.entries()) {
+      if (item.translation_pending) {
+        if (index >= lastReady) break;
+        if (!skipBlocked) {
+          if (speechWaitRef.current?.eventId !== item.event_id) {
+            clearSpeechWait();
+            speechWaitRef.current = {
+              eventId: item.event_id,
+              timer: window.setTimeout(() => queueReadySpeech(subtitlesRef.current, true), SPEECH_ORDER_GRACE_MS),
+            };
+          }
+          return;
+        }
+      } else if (item.translated_text.trim()) {
+        playbackQueue.enqueue(item.event_id, item.translated_text, item.session_id);
+      }
+      pendingSpeech.delete(item.event_id);
+    }
+    clearSpeechWait();
+  };
 
   const applyEvents = (events: SubtitleEvent[]) => {
     let next = subtitlesRef.current;
@@ -75,15 +124,7 @@ export function useRealtimeSession(
         }
       }
 
-      if (pendingSpeech.size === 0) continue;
-      for (const item of next) {
-        if (!pendingSpeech.has(item.event_id)) continue;
-        if (item.translation_pending) break;
-        pendingSpeech.delete(item.event_id);
-        if (item.translated_text.trim()) {
-          playbackQueueRef.current.enqueue(item.event_id, item.translated_text, item.session_id);
-        }
-      }
+      queueReadySpeech(next);
     }
     subtitlesRef.current = next;
     setSubtitles(next);
@@ -91,8 +132,8 @@ export function useRealtimeSession(
 
   const connect = () => {
     clientRef.current?.close();
-    playbackQueueRef.current.clear();
-    pendingSpeechRef.current.clear();
+    clearSpeech();
+    setTtsError(null);
     finishingRef.current = false;
     subtitlesRef.current = [];
     setSubtitles(subtitlesRef.current);
@@ -106,6 +147,7 @@ export function useRealtimeSession(
     const client = new RealtimeClient(url ?? realtimeUrl(), {
       onOpen: () => setConnectionStatus("connected"),
       onClose: () => {
+        clearSpeech();
         setConnectionClosed(true);
         setConnectionStatus((current) => current === "error" ? current : "disconnected");
       },
@@ -128,8 +170,7 @@ export function useRealtimeSession(
     const client = clientRef.current;
     clientRef.current = null;
     client?.close();
-    pendingSpeechRef.current.clear();
-    playbackQueueRef.current.clear();
+    clearSpeech();
     setTtsPlaybackActive(false);
     setConnectionStatus((current) => current === "error" ? current : "idle");
   };
@@ -137,8 +178,7 @@ export function useRealtimeSession(
   const finish = async () => {
     const client = clientRef.current;
     finishingRef.current = true;
-    pendingSpeechRef.current.clear();
-    playbackQueueRef.current.clear();
+    clearSpeech();
     const completed = (await client?.finish()) ?? false;
     if (client !== clientRef.current) return { completed: false, subtitles: [] };
     disconnect();
@@ -159,6 +199,8 @@ export function useRealtimeSession(
     connectionClosed,
     subtitles,
     ttsPlaybackActive,
+    ttsError,
+    unlockTts: () => playbackQueue.unlock?.(),
     connect,
     disconnect,
     finish,

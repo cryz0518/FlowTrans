@@ -5,6 +5,8 @@ const { backendUrl, isDev, devServerUrl, openDevTools } = require("./backendConf
 
 let mainWindow = null;
 let floatingWindow = null;
+let floatingSubtitles;
+let floatingControlState;
 
 function appUrl() {
   if (isDev) {
@@ -42,8 +44,10 @@ function createMainWindow() {
     mainWindow.webContents.openDevTools({ mode: "detach" });
   }
   mainWindow.on("closed", () => {
-    closeFloatingWindow();
     mainWindow = null;
+    floatingSubtitles = undefined;
+    floatingControlState = undefined;
+    closeFloatingWindow();
   });
   return mainWindow;
 }
@@ -54,7 +58,7 @@ function createFloatingWindow() {
     return floatingWindow;
   }
 
-  floatingWindow = new BrowserWindow({
+  const window = new BrowserWindow({
     width: 720,
     height: 220,
     minWidth: 360,
@@ -72,22 +76,26 @@ function createFloatingWindow() {
     },
   });
 
-  floatingWindow.setAlwaysOnTop(true, "screen-saver");
-  attachWindowDiagnostics(floatingWindow);
+  floatingWindow = window;
+  window.setAlwaysOnTop(true, "screen-saver");
+  attachWindowDiagnostics(window);
   const url = floatingWindowUrl();
   console.log(`[main] loading floating ${url}`);
-  floatingWindow.loadURL(url);
-  floatingWindow.on("closed", () => {
+  window.loadURL(url);
+  window.on("closed", () => {
+    if (floatingWindow && floatingWindow !== window) return;
     floatingWindow = null;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("floating:closed");
+    }
   });
-  return floatingWindow;
+  return window;
 }
 
 function closeFloatingWindow() {
-  if (floatingWindow && !floatingWindow.isDestroyed()) {
-    floatingWindow.close();
-  }
+  const window = floatingWindow;
   floatingWindow = null;
+  if (window && !window.isDestroyed()) window.close();
 }
 
 function configureFloatingWindowIpc() {
@@ -98,14 +106,22 @@ function configureFloatingWindowIpc() {
     closeFloatingWindow();
   });
   ipcMain.handle("floating:subtitles", (_event, snapshot) => {
+    floatingSubtitles = snapshot;
     if (floatingWindow && !floatingWindow.isDestroyed()) {
       floatingWindow.webContents.send("floating:subtitles", snapshot);
     }
   });
   ipcMain.handle("floating:control-state", (_event, state) => {
+    floatingControlState = state;
     if (floatingWindow && !floatingWindow.isDestroyed()) {
       floatingWindow.webContents.send("floating:control-state", state);
     }
+  });
+  ipcMain.handle("floating:sync", ({ sender, senderFrame }) => {
+    if (!floatingWindow || floatingWindow.isDestroyed() || sender !== floatingWindow.webContents ||
+        !senderFrame || senderFrame !== sender.mainFrame || senderFrame.url !== floatingWindowUrl()) return;
+    if (floatingSubtitles) sender.send("floating:subtitles", floatingSubtitles);
+    if (floatingControlState) sender.send("floating:control-state", floatingControlState);
   });
   ipcMain.handle("floating:control-command", (_event, command) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -128,6 +144,7 @@ async function postBackend(event, endpoint, body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     redirect: "error",
+    signal: endpoint === "/api/tts/synthesize" ? AbortSignal.timeout(9000) : undefined,
   });
   const headers = {};
   for (const name of ["content-type", "x-audio-format", "x-sample-rate"]) {

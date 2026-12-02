@@ -70,6 +70,18 @@ describe("synthesizeTts", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("forwards cancellation to the request and rejects empty audio", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, {
+      status: 200,
+      headers: { "Content-Type": "audio/mpeg" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(synthesizeTts("中文", { signal: controller.signal })).rejects.toThrow("空音频");
+    expect(fetchMock).toHaveBeenCalledWith("/api/tts/synthesize", expect.objectContaining({ signal: controller.signal }));
+  });
+
   it("throws a readable error when synthesis fails", async () => {
     vi.stubGlobal(
       "fetch",

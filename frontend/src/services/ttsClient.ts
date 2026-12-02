@@ -10,6 +10,7 @@ export type TtsAudioResult = {
 type SynthesizeTtsOptions = {
   apiBaseUrl?: string;
   sessionId?: string;
+  signal?: AbortSignal;
 };
 
 export async function synthesizeTts(
@@ -25,6 +26,7 @@ export async function synthesizeTts(
     { text, session_id: options.sessionId },
     options.apiBaseUrl,
     window.flowtransBackend?.synthesizeTts,
+    options.signal,
   );
 
   if (!response.ok) {
@@ -33,6 +35,9 @@ export async function synthesizeTts(
 
   const mimeType = response.headers.get("Content-Type") ?? "application/octet-stream";
   const audio = await response.blob();
+  if (audio.size === 0) {
+    throw new Error("语音合成返回了空音频");
+  }
   return {
     audio,
     mimeType,

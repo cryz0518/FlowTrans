@@ -7,6 +7,7 @@ import type { FloatingSubtitleSnapshot } from "../types/desktop";
 describe("FloatingSubtitleWindow", () => {
   afterEach(() => {
     cleanup();
+    delete window.flowtransDesktop;
     vi.useRealTimers();
   });
 
@@ -33,7 +34,7 @@ describe("FloatingSubtitleWindow", () => {
     expect(screen.getByText("早上好")).toBeInTheDocument();
   });
 
-  it("breaks source text and the active translation segment into lyric-style lines", () => {
+  it("stacks the complete English and Chinese text for the same utterance", () => {
     const snapshot: FloatingSubtitleSnapshot = {
       current: {
         eventId: "event-1",
@@ -45,10 +46,9 @@ describe("FloatingSubtitleWindow", () => {
 
     render(<FloatingSubtitleWindow initialSnapshot={snapshot} />);
 
-    expect(screen.getByText("This is a long English subtitle")).toBeInTheDocument();
-    expect(screen.getByText("that should wrap softly")).toBeInTheDocument();
-    expect(screen.getByText("这是一段很长的中文字幕内容，")).toBeInTheDocument();
-    expect(screen.queryByText("需要像桌面歌词一样分成几")).not.toBeInTheDocument();
+    const pair = screen.getByRole("article");
+    expect(pair.children[0]).toHaveTextContent(snapshot.current!.sourceText);
+    expect(pair.children[1]).toHaveTextContent(snapshot.current!.translatedText);
   });
 
   it("advances long translated text quickly enough for realtime subtitles", () => {
@@ -63,6 +63,7 @@ describe("FloatingSubtitleWindow", () => {
     };
 
     render(<FloatingSubtitleWindow initialSnapshot={snapshot} />);
+    fireEvent.click(screen.getByRole("button", { name: "只中文" }));
 
     expect(screen.getByText("今天非常高兴，我们一起去游乐园，")).toBeInTheDocument();
     expect(screen.queryByText("吃了棒棒糖，冰淇淋，过山车。")).not.toBeInTheDocument();
@@ -101,6 +102,7 @@ describe("FloatingSubtitleWindow", () => {
     };
 
     render(<FloatingSubtitleWindow initialSnapshot={snapshot} />);
+    fireEvent.click(screen.getByRole("button", { name: "只中文" }));
     act(() => {
       vi.advanceTimersByTime(900);
     });
@@ -119,6 +121,41 @@ describe("FloatingSubtitleWindow", () => {
 
     expect(screen.queryByText("今天非常高兴，我们一起去游乐园，")).not.toBeInTheDocument();
     expect(screen.getByText("吃了棒棒糖，冰淇淋，还坐了过山车。")).toBeInTheDocument();
+  });
+
+  it("holds a translated pair during a pending update and clears it for a new record", () => {
+    let subtitleListener: ((snapshot: FloatingSubtitleSnapshot) => void) | undefined;
+    const requestFloatingState = vi.fn(async () => undefined);
+    window.flowtransDesktop = {
+      openFloatingWindow: vi.fn(),
+      closeFloatingWindow: vi.fn(),
+      sendFloatingControlState: vi.fn(),
+      sendFloatingSubtitles: vi.fn(),
+      onFloatingControlState: vi.fn(() => () => undefined),
+      sendFloatingControlCommand: vi.fn(),
+      onFloatingControlCommand: vi.fn(() => () => undefined),
+      onFloatingSubtitles: vi.fn((listener) => {
+        subtitleListener = listener;
+        return vi.fn();
+      }),
+      requestFloatingState,
+    };
+    const prior = { eventId: "prior", displayKey: "prior", sourceText: "Old sentence", translatedText: "上一句" };
+    const pending = { eventId: "next", displayKey: "next", sourceText: "New sentence", translatedText: "" };
+
+    render(<FloatingSubtitleWindow initialSnapshot={{ sessionId: "session", current: prior }} />);
+    expect(requestFloatingState).toHaveBeenCalledOnce();
+    act(() => subtitleListener?.({ sessionId: "session", current: pending }));
+    expect(screen.getByText("Old sentence")).toBeInTheDocument();
+    expect(screen.getByText("上一句")).toBeInTheDocument();
+    expect(screen.queryByText("New sentence")).not.toBeInTheDocument();
+
+    act(() => subtitleListener?.({ sessionId: "session", current: { ...pending, translatedText: "下一句" } }));
+    expect(screen.getByText("New sentence")).toBeInTheDocument();
+    expect(screen.getByText("下一句")).toBeInTheDocument();
+    act(() => subtitleListener?.({ current: null }));
+    expect(screen.getByText("等待字幕同步")).toBeInTheDocument();
+    expect(screen.queryByText("下一句")).not.toBeInTheDocument();
   });
 
   it("shows the shared start state and sends start and stop commands", () => {

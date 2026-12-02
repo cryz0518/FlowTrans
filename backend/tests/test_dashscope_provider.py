@@ -6,6 +6,7 @@ import pytest
 from app.providers.dashscope_asr import AsrTranscript
 from app.providers.dashscope_provider import (
     DashScopeProvider,
+    DashScopeTtsSynthesizer,
     MissingDashScopeApiKey,
     ProviderRuntimeError,
 )
@@ -471,6 +472,34 @@ def test_dashscope_provider_includes_tts_response_error_detail() -> None:
 
     with pytest.raises(ProviderRuntimeError, match="voice not found"):
         provider.synthesize_speech("欢迎使用 FlowTrans。")
+
+
+def test_cosyvoice_sdk_completion_timeout_closes_connection(monkeypatch) -> None:
+    import dashscope
+    from dashscope.audio import tts_v2
+
+    class StalledSpeech:
+        closed = False
+
+        def call(self, text: str, timeout_millis: int) -> bytes:
+            assert text == "中文语音"
+            assert timeout_millis == 8_000
+            raise TimeoutError("speech completion timed out")
+
+        def close(self) -> None:
+            self.closed = True
+
+    speech = StalledSpeech()
+    monkeypatch.setattr(dashscope, "api_key", None)
+    monkeypatch.setattr(tts_v2, "SpeechSynthesizer", lambda **options: speech)
+
+    with pytest.raises(TimeoutError, match="speech completion timed out"):
+        DashScopeTtsSynthesizer().synthesize(
+            api_key="test-key", model="cosyvoice-v3-flash", voice="longanyang", audio_format="mp3",
+            sample_rate=24000, text="中文语音",
+        )
+
+    assert speech.closed
 
 
 def test_dashscope_provider_includes_sdk_tts_error_detail() -> None:

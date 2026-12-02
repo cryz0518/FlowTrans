@@ -4,6 +4,7 @@ import { ControlPanel } from "./components/ControlPanel";
 import { MeetingMinutesPanel } from "./components/MeetingMinutesPanel";
 import { StatusBar } from "./components/StatusBar";
 import { SubtitlePanel } from "./components/SubtitlePanel";
+import { TranslationHistorySidebar } from "./components/TranslationHistorySidebar";
 import { useAudioCapture } from "./hooks/useAudioCapture";
 import { useRealtimeSession } from "./hooks/useRealtimeSession";
 import { shouldSendCapturedAudio } from "./services/audioSendGate";
@@ -17,11 +18,18 @@ import {
   saveMeetingMinutesHistoryRecord,
   type MeetingMinutesHistoryRecord,
 } from "./services/meetingMinutesHistory";
+import {
+  createTranslationHistoryRecord,
+  loadTranslationHistory,
+  writeTranslationHistory,
+  type TranslationHistoryRecord,
+} from "./services/translationHistory";
 import "./types/desktop";
 import type { InputSource, SubtitleEvent } from "./types/events";
 
 type ActiveView = "subtitles" | "minutes";
 type MeetingMinutesStatus = "idle" | "generating" | "ready";
+const EMPTY_SUBTITLES: SubtitleEvent[] = [];
 
 export function App() {
   const [inputSource, setInputSource] = useState<InputSource>("microphone");
@@ -29,6 +37,9 @@ export function App() {
   const [floatingEnabled, setFloatingEnabled] = useState(false);
   const [runningRequested, setRunningRequested] = useState(false);
   const [activeView, setActiveView] = useState<ActiveView>("subtitles");
+  const [translationHistory, setTranslationHistory] = useState(loadTranslationHistory);
+  const [selectedTranslationId, setSelectedTranslationId] = useState<string | null>(null);
+  const [translationHistoryError, setTranslationHistoryError] = useState<string | null>(null);
   const [meetingMinutesStatus, setMeetingMinutesStatus] = useState<MeetingMinutesStatus>("idle");
   const [meetingMinutesProgress, setMeetingMinutesProgress] = useState(0);
   const [meetingMinutesContent, setMeetingMinutesContent] = useState("");
@@ -39,12 +50,13 @@ export function App() {
     () => loadMeetingMinutesHistory()[0]?.id ?? null,
   );
   const activeSessionIdRef = useRef<string | null>(null);
-  const latestSessionIdRef = useRef<string | undefined>();
   const stoppingRef = useRef(false);
   const ttsPlaybackActiveRef = useRef(false);
   const session = useRealtimeSession(undefined, { ttsEnabled });
   const capture = useAudioCapture();
   const isRunning = runningRequested;
+  const selectedTranslation = translationHistory.find((record) => record.id === selectedTranslationId);
+  const displayedSubtitles = isRunning ? session.subtitles : selectedTranslation?.subtitles ?? EMPTY_SUBTITLES;
   ttsPlaybackActiveRef.current = session.ttsPlaybackActive;
   const desktopControlsAvailable = window.flowtransDesktop !== undefined;
 
@@ -57,11 +69,13 @@ export function App() {
     }
   };
 
+  useEffect(() => window.flowtransDesktop?.onFloatingWindowClosed?.(() => setFloatingEnabled(false)), [desktopControlsAvailable]);
+
   useEffect(() => {
     if (desktopControlsAvailable) {
-      void window.flowtransDesktop?.sendFloatingSubtitles(toFloatingSubtitleSnapshot(session.subtitles));
+      void window.flowtransDesktop?.sendFloatingSubtitles(toFloatingSubtitleSnapshot(displayedSubtitles));
     }
-  }, [desktopControlsAvailable, session.subtitles]);
+  }, [desktopControlsAvailable, displayedSubtitles]);
 
   useEffect(() => {
     if (desktopControlsAvailable) {
@@ -69,21 +83,47 @@ export function App() {
     }
   }, [desktopControlsAvailable, isRunning, ttsEnabled]);
 
+  const updateTranslationHistory = useCallback((records: TranslationHistoryRecord[]) => {
+    try {
+      writeTranslationHistory(records);
+      setTranslationHistoryError(null);
+    } catch {
+      setTranslationHistoryError("翻译记录写入本地失败，本次更改仅保留在当前窗口");
+    }
+    setTranslationHistory(records);
+  }, []);
+
+  const saveTranslation = useCallback((id: string, subtitles: SubtitleEvent[]) => {
+    const record = createTranslationHistoryRecord({ id, subtitles });
+    if (!record) return;
+    updateTranslationHistory([record, ...translationHistory.filter((item) => item.id !== id)]);
+    setSelectedTranslationId(id);
+  }, [translationHistory, updateTranslationHistory]);
+
+  const openTranslation = (id: string | null) => {
+    if (activeSessionIdRef.current) return;
+    setSelectedTranslationId(id);
+    setActiveView("subtitles");
+  };
+
   useEffect(() => {
     if (session.connectionClosed && activeSessionIdRef.current && !stoppingRef.current) {
+      saveTranslation(activeSessionIdRef.current, session.subtitles);
       activeSessionIdRef.current = null;
       capture.stop();
       setRunningRequested(false);
     }
-  }, [capture, session.connectionClosed]);
+  }, [capture, saveTranslation, session.connectionClosed, session.subtitles]);
 
   const start = useCallback(async () => {
     if (activeSessionIdRef.current) return;
     const sessionId = crypto.randomUUID();
     activeSessionIdRef.current = sessionId;
-    latestSessionIdRef.current = sessionId;
     let chunkIndex = 0;
+    setSelectedTranslationId(null);
+    setActiveView("subtitles");
     setRunningRequested(true);
+    if (ttsEnabled) session.unlockTts();
     session.connect();
     const started = await capture.start(inputSource, (audio) => {
       if (activeSessionIdRef.current !== sessionId || !shouldSendCapturedAudio(inputSource, ttsPlaybackActiveRef.current)) {
@@ -105,7 +145,12 @@ export function App() {
       setRunningRequested(false);
       session.disconnect();
     }
-  }, [capture, inputSource, session]);
+  }, [capture, inputSource, session, ttsEnabled]);
+
+  const changeTtsEnabled = (enabled: boolean) => {
+    if (enabled) session.unlockTts();
+    setTtsEnabled(enabled);
+  };
 
   const generateMeetingMinutes = useCallback(async (subtitles: SubtitleEvent[], sessionId?: string) => {
     setActiveView("minutes");
@@ -176,6 +221,7 @@ export function App() {
     stoppingRef.current = true;
     capture.stop({ flush: true });
     const { completed, subtitles } = await session.finish();
+    saveTranslation(sessionId, subtitles);
     activeSessionIdRef.current = null;
     stoppingRef.current = false;
     setRunningRequested(false);
@@ -184,7 +230,7 @@ export function App() {
     if (options.askMeetingMinutes !== false && window.confirm(prompt)) {
       void generateMeetingMinutes(subtitles, sessionId);
     }
-  }, [capture, generateMeetingMinutes, session]);
+  }, [capture, generateMeetingMinutes, saveTranslation, session]);
 
   useEffect(() => {
     if (!desktopControlsAvailable) {
@@ -197,7 +243,7 @@ export function App() {
       } else if (command === "stop") {
         void stop({ askMeetingMinutes: false });
       } else if (command.type === "tts") {
-        setTtsEnabled(command.enabled);
+        changeTtsEnabled(command.enabled);
       }
     });
   }, [desktopControlsAvailable, start, stop]);
@@ -212,23 +258,40 @@ export function App() {
       </header>
       <StatusBar
         status={capture.captureStatus === "error" ? "error" : session.connectionStatus}
-        detail={capture.captureError ?? session.connectionError ?? undefined}
+        detail={capture.captureError ?? session.connectionError ?? session.ttsError ?? translationHistoryError ?? undefined}
       />
       <div className="workbench">
-        <ControlPanel
-          inputSource={inputSource}
-          isConnected={isRunning}
-          ttsEnabled={ttsEnabled}
-          floatingEnabled={floatingEnabled}
-          desktopControlsAvailable={desktopControlsAvailable}
-          onSourceChange={setInputSource}
-          onTtsChange={setTtsEnabled}
-          onFloatingChange={setFloatingWindowEnabled}
-          onTranslationOpen={() => setActiveView("subtitles")}
-          onMeetingMinutesOpen={() => setActiveView("minutes")}
-          onStart={start}
-          onStop={stop}
-        />
+        <div className="workbench-sidebar">
+          <TranslationHistorySidebar
+            records={translationHistory}
+            selectedRecordId={selectedTranslationId}
+            recording={isRunning}
+            onNew={() => openTranslation(null)}
+            onSelect={openTranslation}
+            onRename={(id, title) => updateTranslationHistory(translationHistory.map((record) =>
+              record.id === id ? { ...record, title } : record,
+            ))}
+            onDelete={(id) => {
+              if (!window.confirm("删除这条翻译记录？")) return;
+              updateTranslationHistory(translationHistory.filter((record) => record.id !== id));
+              if (selectedTranslationId === id) setSelectedTranslationId(null);
+            }}
+          />
+          <ControlPanel
+            inputSource={inputSource}
+            isConnected={isRunning}
+            ttsEnabled={ttsEnabled}
+            floatingEnabled={floatingEnabled}
+            desktopControlsAvailable={desktopControlsAvailable}
+            onSourceChange={setInputSource}
+            onTtsChange={changeTtsEnabled}
+            onFloatingChange={setFloatingWindowEnabled}
+            onTranslationOpen={() => setActiveView("subtitles")}
+            onMeetingMinutesOpen={() => setActiveView("minutes")}
+            onStart={start}
+            onStop={stop}
+          />
+        </div>
         {activeView === "minutes" ? (
           <MeetingMinutesPanel
             status={meetingMinutesStatus}
@@ -236,13 +299,13 @@ export function App() {
             content={meetingMinutesContent}
             historyRecords={meetingMinutesHistory}
             selectedHistoryId={selectedMeetingMinutesHistoryId}
-            onGenerate={() => void generateMeetingMinutes(session.subtitles, latestSessionIdRef.current)}
+            onGenerate={() => void generateMeetingMinutes(displayedSubtitles, displayedSubtitles[0]?.session_id)}
             onSave={saveMeetingMinutes}
             onHistorySelect={selectMeetingMinutesHistory}
             onHistoryDelete={deleteMeetingMinutesHistory}
           />
         ) : (
-          <SubtitlePanel subtitles={session.subtitles} />
+          <SubtitlePanel subtitles={displayedSubtitles} />
         )}
       </div>
     </main>

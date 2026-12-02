@@ -121,6 +121,39 @@ describe("useRealtimeSession", () => {
     vi.unstubAllGlobals();
   });
 
+  it("speaks a ready translation even when an earlier sentence is still waiting", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      const { result, unmount } = renderHook(() => useRealtimeSession("ws://test", { ttsEnabled: true }));
+      act(() => result.current.connect());
+      const socket = MockWebSocket.instances[0];
+      const queue = vi.mocked(TtsPlaybackQueue).mock.results[0].value;
+      const first: SubtitleEvent = {
+        event_id: "first", session_id: "session", event_type: "final", source_text: "First sentence",
+        translated_text: "", translation_pending: true, replaces_event_id: null, reason: null,
+      };
+      const receive = (...events: SubtitleEvent[]) => act(() => {
+        socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "subtitle_events", events }) }));
+      });
+      receive(first, { ...first, event_id: "later", translated_text: "下一句", translation_pending: false });
+      expect(queue.enqueue).not.toHaveBeenCalled();
+
+      act(() => vi.advanceTimersByTime(2500));
+      expect(queue.enqueue).toHaveBeenCalledWith("later", "下一句", "session");
+      receive({
+        ...first, event_id: "revision", event_type: "revision", replaces_event_id: "first",
+        translated_text: "第一句", translation_pending: false,
+      });
+      expect(queue.enqueue).toHaveBeenCalledOnce();
+      expect(result.current.subtitles[0].translated_text).toBe("第一句");
+      unmount();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("does not queue final subtitles when TTS playback is disabled", () => {
     vi.stubGlobal("WebSocket", MockWebSocket);
     const { result } = renderHook(() => useRealtimeSession("ws://test"));

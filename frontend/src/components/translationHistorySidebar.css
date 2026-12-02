@@ -1,0 +1,122 @@
+.translation-history-sidebar {
+  align-self: start;
+  min-width: 0;
+  padding: 16px;
+}
+
+.translation-history-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.translation-history-header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.translation-history-header button {
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.translation-history-state {
+  margin: 8px 0;
+  color: #5d6679;
+  font-size: 13px;
+}
+
+.translation-history-list {
+  display: grid;
+  gap: 8px;
+  max-height: min(62vh, 640px);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.translation-history-entry {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid #dce2ec;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.translation-history-entry[data-selected="true"] {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+.translation-history-select {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  min-height: 44px;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: #18202f;
+  text-align: left;
+  cursor: pointer;
+}
+
+.translation-history-select span {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.translation-history-select time {
+  color: #5d6679;
+  font-size: 12px;
+}
+
+.translation-history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.translation-history-actions button {
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1px solid #cbd4e2;
+  border-radius: 6px;
+  background: #fff;
+  color: #39465d;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.translation-history-rename input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px;
+  border: 1px solid #cbd4e2;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.translation-history-sidebar :is(button, input):focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.translation-history-sidebar button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 760px) {
+  .translation-history-list {
+    max-height: min(34vh, 260px);
+  }
+}

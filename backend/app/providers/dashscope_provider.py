@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
@@ -11,6 +12,7 @@ from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSession
 PARTIAL_TRANSLATION_MIN_TEXT_GROWTH = 12
 PARTIAL_TRANSLATION_MIN_CHARS = 6
 PARTIAL_TRANSLATION_MIN_WORDS = 2
+TTS_COMPLETION_TIMEOUT_MS = 8_000
 
 
 class MissingDashScopeApiKey(RuntimeError):
@@ -61,7 +63,12 @@ class DashScopeTtsSynthesizer:
             voice=voice,
             format=audio_format_value,
         )
-        audio = synthesizer.call(text)
+        try:
+            audio = synthesizer.call(text, timeout_millis=TTS_COMPLETION_TIMEOUT_MS)
+        except Exception:
+            with suppress(Exception):
+                synthesizer.close()
+            raise
         if not isinstance(audio, bytes):
             raise ProviderRuntimeError("DashScope TTS response is invalid")
         return audio

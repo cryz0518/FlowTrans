@@ -5,10 +5,12 @@ export type FloatingSubtitleItem = {
   displayKey: string;
   sourceText: string;
   translatedText: string;
+  translationFailed?: boolean;
 };
 
 export type FloatingSubtitleSnapshot = {
   current: FloatingSubtitleItem | null;
+  sessionId?: string;
 };
 
 export type FloatingControlState = {
@@ -25,6 +27,8 @@ export type FlowTransDesktopApi = {
   sendFloatingSubtitles: (snapshot: FloatingSubtitleSnapshot) => Promise<void>;
   sendFloatingControlState: (state: FloatingControlState) => Promise<void>;
   sendFloatingControlCommand: (command: FloatingControlCommand) => Promise<void>;
+  requestFloatingState?: () => Promise<void>;
+  onFloatingWindowClosed?: (listener: () => void) => () => void;
   onFloatingSubtitles: (listener: (snapshot: FloatingSubtitleSnapshot) => void) => () => void;
   onFloatingControlState: (listener: (state: FloatingControlState) => void) => () => void;
   onFloatingControlCommand: (listener: (command: FloatingControlCommand) => void) => () => void;
