@@ -57,3 +57,14 @@ def test_settings_normalizes_default_origin_port_and_log_directory(tmp_path: Pat
     settings = Settings(vite_dev_server_url="http://LOCALHOST:80/", telemetry_log_path=tmp_path)
     assert settings.vite_dev_server_url == "http://localhost"
     assert settings.telemetry_log_path == tmp_path / "flowtrans.jsonl"
+
+
+def test_dotenv_api_key_takes_precedence_over_process_key(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "process-test-key")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("DASHSCOPE_API_KEY=file-test-key\n", encoding="utf-8")
+
+    assert Settings(_env_file=dotenv).dashscope_api_key == "file-test-key"
+
+    dotenv.write_text("DASHSCOPE_API_KEY=\n", encoding="utf-8")
+    assert Settings(_env_file=dotenv).dashscope_api_key == "process-test-key"

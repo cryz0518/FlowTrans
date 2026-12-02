@@ -8,12 +8,14 @@ from typing import Awaitable, Callable, Protocol
 from uuid import uuid4
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from app.core.telemetry import elapsed_ms, record_event
 
 logger = logging.getLogger(__name__)
 TRANSCRIPT_RECEIVE_ATTEMPTS = 3
 TRANSCRIPT_RECEIVE_TIMEOUT_SECONDS = 0.12
+SESSION_UPDATE_TIMEOUT_SECONDS = 5
 PCM_BYTES_PER_MILLISECOND = 32  # 16 kHz mono PCM16
 
 
@@ -27,6 +29,10 @@ ConnectFn = Callable[[str, dict[str, str]], Awaitable[JsonWebSocket]]
 
 
 class DashScopeAsrSessionError(RuntimeError):
+    pass
+
+
+class DashScopeAsrStartupError(DashScopeAsrSessionError):
     pass
 
 
@@ -70,6 +76,7 @@ class DashScopeAsrSession:
         self._endpoint = endpoint
         self._connect = connect
         self._websocket: JsonWebSocket | None = None
+        self._ready = False
         self._last_partial: AsrTranscript | None = None
         self.session_id: str | None = None
         self.finished = False
@@ -79,7 +86,7 @@ class DashScopeAsrSession:
 
     @property
     def connected(self) -> bool:
-        return self._websocket is not None
+        return self._ready
 
     async def connect(self) -> None:
         if self._websocket is not None:
@@ -97,6 +104,7 @@ class DashScopeAsrSession:
             await self._websocket.send_json(
                 {
                     "type": "session.update",
+                    "event_id": f"event_{uuid4().hex}",
                     "session": {
                         "modalities": ["text"],
                         "input_audio_format": "pcm",
@@ -110,9 +118,29 @@ class DashScopeAsrSession:
                     },
                 }
             )
+            async with asyncio.timeout(SESSION_UPDATE_TIMEOUT_SECONDS):
+                while True:
+                    event = await self._websocket.receive_json()
+                    event_type = event.get("type")
+                    if event_type in {"session.created", "session.updated"}:
+                        self._remember_provider_session(event)
+                    if event_type == "session.updated":
+                        self._ready = True
+                        return
+                    if event_type == "error":
+                        raise DashScopeAsrStartupError("DashScope 语音识别服务拒绝了会话配置")
+        except ConnectionClosed as exc:
+            close_code = exc.rcvd.code if exc.rcvd else 1006
+            await self.close(error_type=type(exc).__name__, close_code=close_code)
+            raise DashScopeAsrStartupError(f"DashScope 语音识别初始化时断开（WebSocket {close_code}）") from exc
+        except TimeoutError as exc:
+            await self.close(error_type=type(exc).__name__)
+            raise DashScopeAsrStartupError("等待 DashScope 语音识别初始化超时") from exc
         except Exception as exc:
             await self.close(error_type=type(exc).__name__)
-            raise DashScopeAsrSessionError("ASR realtime connection failed") from exc
+            if isinstance(exc, DashScopeAsrStartupError):
+                raise
+            raise DashScopeAsrStartupError("ASR realtime connection failed") from exc
 
     async def send_audio(self, audio: bytes, mime_type: str) -> AsrTranscript | None:
         await self.append_audio(audio, mime_type)
@@ -129,6 +157,8 @@ class DashScopeAsrSession:
             try:
                 await self.connect()
                 await self._send_audio_append(audio)
+            except DashScopeAsrStartupError:
+                raise
             except Exception as retry_exc:
                 await self.close(error_type=type(retry_exc).__name__)
                 raise DashScopeAsrSessionError("ASR realtime connection lost while sending audio") from retry_exc
@@ -147,7 +177,7 @@ class DashScopeAsrSession:
 
     async def receive_transcript(self) -> AsrTranscript | None:
         websocket = self._websocket
-        if websocket is None or self.finished:
+        if websocket is None or not self.connected or self.finished:
             return None
         for _ in range(TRANSCRIPT_RECEIVE_ATTEMPTS):
             try:
@@ -160,7 +190,8 @@ class DashScopeAsrSession:
             except Exception as exc:
                 if websocket is not self._websocket:
                     return None
-                await self.close(error_type=type(exc).__name__)
+                close_code = (exc.rcvd.code if exc.rcvd else 1006) if isinstance(exc, ConnectionClosed) else None
+                await self.close(error_type=type(exc).__name__, close_code=close_code)
                 raise DashScopeAsrSessionError("ASR realtime receive failed") from exc
             if websocket is not self._websocket:
                 return None
@@ -169,9 +200,7 @@ class DashScopeAsrSession:
                 self.finished = True
                 return None
             if event_type in {"session.created", "session.updated"}:
-                session = event.get("session")
-                if isinstance(session, dict) and isinstance(session.get("id"), str):
-                    self._provider_session_id = session["id"]
+                self._remember_provider_session(event)
             if event_type == "error":
                 await self.close(error_type="ASRUpstreamError")
                 raise DashScopeAsrSessionError("ASR realtime service returned an error")
@@ -194,9 +223,15 @@ class DashScopeAsrSession:
                 return transcript
         return None
 
-    async def close(self, *, error_type: str | None = None) -> None:
+    def _remember_provider_session(self, event: dict) -> None:
+        session = event.get("session")
+        if isinstance(session, dict) and isinstance(session.get("id"), str):
+            self._provider_session_id = session["id"]
+
+    async def close(self, *, error_type: str | None = None, close_code: int | None = None) -> None:
         websocket = self._websocket
         self._websocket = None
+        self._ready = False
         started = self._started
         self._started = None
         if started is not None:
@@ -208,6 +243,7 @@ class DashScopeAsrSession:
                 duration_ms=elapsed_ms(started),
                 outcome="ok" if self.finished and error_type is None else "error",
                 error_type=error_type or (None if self.finished else "ASRSessionIncomplete"),
+                close_code=close_code,
                 provider_session_id=self._provider_session_id,
                 usage={"submitted_audio_ms": self._submitted_bytes / PCM_BYTES_PER_MILLISECOND},
                 usage_source="estimate",
@@ -226,6 +262,7 @@ class DashScopeAsrSession:
         await self._websocket.send_json(
             {
                 "type": "input_audio_buffer.append",
+                "event_id": f"event_{uuid4().hex}",
                 "audio": base64.b64encode(audio).decode("ascii"),
             }
         )

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.main import create_app
-from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError
+from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError, DashScopeAsrStartupError
 from app.providers.dashscope_provider import DashScopeProvider, ProviderRuntimeError
 from app.providers.fake_provider import FakeProvider
 from app.ws.realtime import _stream_recognized_subtitles, _stream_transcripts
@@ -22,6 +22,23 @@ def make_payload(chunk_index: int = 0) -> dict:
         "mime_type": "audio/webm",
         "payload_b64": base64.b64encode(b"abc").decode("ascii"),
     }
+
+
+def test_realtime_closes_with_specific_error_when_asr_cannot_start(monkeypatch) -> None:
+    class UnavailableProvider:
+        async def append_audio(self, audio: bytes, mime_type: str) -> None:
+            raise DashScopeAsrStartupError("ASR startup failed (WebSocket 1006)")
+
+        async def receive_transcript_translation(self):
+            pytest.fail("The transcript stream should start after ASR accepts audio")
+
+    monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: UnavailableProvider())
+    with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+        websocket.send_json(make_payload())
+        assert websocket.receive_json() == {"type": "error", "message": "ASR startup failed (WebSocket 1006)"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            websocket.receive_json()
+        assert closed.value.code == 1011
 
 
 def test_realtime_websocket_accepts_chunk_and_returns_subtitle_event(monkeypatch) -> None:
