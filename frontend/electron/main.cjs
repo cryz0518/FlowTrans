@@ -9,6 +9,8 @@ let mainWindow = null;
 let floatingWindow = null;
 let floatingSubtitles;
 let floatingControlState;
+const ttsStreams = new Map();
+const MAX_TTS_STREAMS = 4;
 
 function appUrl() {
   if (isDev) {
@@ -43,9 +45,9 @@ function createMainWindow() {
 
   attachWindowDiagnostics(mainWindow);
   mainWindow.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) audioDucking?.dispose();
+    if (isMainFrame && !isInPlace) disposeMainWindowResources();
   });
-  mainWindow.webContents.on("render-process-gone", () => audioDucking?.dispose());
+  mainWindow.webContents.on("render-process-gone", disposeMainWindowResources);
   const url = appUrl();
   console.log(`[main] loading ${url}`);
   mainWindow.loadURL(url);
@@ -53,7 +55,7 @@ function createMainWindow() {
     mainWindow.webContents.openDevTools({ mode: "detach" });
   }
   mainWindow.on("closed", () => {
-    audioDucking?.dispose();
+    disposeMainWindowResources();
     mainWindow = null;
     floatingSubtitles = undefined;
     floatingControlState = undefined;
@@ -140,22 +142,29 @@ function configureFloatingWindowIpc() {
   });
 }
 
-async function postBackend(event, endpoint, body) {
-  const frame = event.senderFrame;
-  if (isDev || !frame || event.sender !== mainWindow?.webContents ||
-      frame !== event.sender.mainFrame || frame.url !== appUrl()) {
+function checkBackendSender({ sender, senderFrame }) {
+  if (isDev || !mainWindow || !senderFrame || sender !== mainWindow.webContents ||
+      senderFrame !== sender.mainFrame || senderFrame.url !== appUrl()) {
     throw new Error("Untrusted sender for backend request");
   }
+}
+
+function fetchBackend(endpoint, body, signal) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new Error("Invalid backend request body");
   }
-  const response = await fetch(new URL(endpoint, backendUrl), {
+  return fetch(new URL(endpoint, backendUrl), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     redirect: "error",
-    signal: endpoint === "/api/tts/synthesize" ? AbortSignal.timeout(9000) : undefined,
+    signal,
   });
+}
+
+async function postBackend(event, endpoint, body) {
+  checkBackendSender(event);
+  const response = await fetchBackend(endpoint, body, endpoint === "/api/tts/synthesize" ? AbortSignal.timeout(9000) : undefined);
   const headers = {};
   for (const name of ["content-type", "x-audio-format", "x-sample-rate"]) {
     const value = response.headers.get(name);
@@ -169,9 +178,64 @@ async function postBackend(event, endpoint, body) {
   };
 }
 
+function cancelTtsStream(id) {
+  const stream = ttsStreams.get(id);
+  if (!stream) return;
+  ttsStreams.delete(id);
+  stream.controller.abort();
+  if (stream.reader) void stream.reader.cancel().catch(() => undefined);
+}
+
+function disposeMainWindowResources() {
+  audioDucking?.dispose();
+  for (const id of ttsStreams.keys()) cancelTtsStream(id);
+}
+
 function configureBackendIpc() {
   ipcMain.handle("backend:tts", (event, body) => postBackend(event, "/api/tts/synthesize", body));
   ipcMain.handle("backend:meeting-minutes", (event, body) => postBackend(event, "/api/meeting-minutes/generate", body));
+  ipcMain.handle("backend:tts-stream-open", async (event, id, body) => {
+    checkBackendSender(event);
+    if (typeof id !== "string" || !id || id.length > 64 || ttsStreams.has(id) || ttsStreams.size >= MAX_TTS_STREAMS) {
+      throw new Error("Invalid or unavailable TTS stream");
+    }
+    const stream = { controller: new AbortController(), reader: null, reading: false };
+    ttsStreams.set(id, stream);
+    try {
+      const response = await fetchBackend("/api/tts/stream", body, stream.controller.signal);
+      stream.controller.signal.throwIfAborted();
+      const hasBody = response.ok && response.body !== null;
+      if (hasBody) stream.reader = response.body.getReader();
+      else cancelTtsStream(id);
+      return {
+        status: response.status, statusText: response.statusText,
+        contentType: response.headers.get("content-type"), hasBody,
+      };
+    } catch (error) {
+      if (ttsStreams.get(id) === stream) cancelTtsStream(id);
+      throw error;
+    }
+  });
+  ipcMain.handle("backend:tts-stream-read", async (event, id) => {
+    checkBackendSender(event);
+    const stream = ttsStreams.get(id);
+    if (!stream?.reader || stream.reading) throw new Error("TTS stream is not ready to read");
+    stream.reading = true;
+    try {
+      const { done, value } = await stream.reader.read();
+      if (done && ttsStreams.get(id) === stream) ttsStreams.delete(id);
+      return done ? null : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    } catch (error) {
+      if (ttsStreams.get(id) === stream) cancelTtsStream(id);
+      throw error;
+    } finally {
+      stream.reading = false;
+    }
+  });
+  ipcMain.handle("backend:tts-stream-cancel", (event, id) => {
+    checkBackendSender(event);
+    cancelTtsStream(id);
+  });
 }
 
 function configureSystemPlaybackIpc() {
@@ -245,7 +309,7 @@ function configureMediaPermissions() {
   });
 }
 
-app.on("before-quit", () => audioDucking?.dispose());
+app.on("before-quit", disposeMainWindowResources);
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     app.quit();

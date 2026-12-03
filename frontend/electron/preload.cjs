@@ -37,5 +37,8 @@ contextBridge.exposeInMainWorld("flowtransDesktop", {
 
 contextBridge.exposeInMainWorld("flowtransBackend", {
   synthesizeTts: (body) => ipcRenderer.invoke("backend:tts", body),
+  openTtsStream: (id, body) => ipcRenderer.invoke("backend:tts-stream-open", id, body),
+  readTtsStream: (id) => ipcRenderer.invoke("backend:tts-stream-read", id),
+  cancelTtsStream: (id) => ipcRenderer.invoke("backend:tts-stream-cancel", id),
   generateMeetingMinutes: (body) => ipcRenderer.invoke("backend:meeting-minutes", body),
 });

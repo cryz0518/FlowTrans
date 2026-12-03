@@ -275,3 +275,33 @@ test("Windows audio IPC ducks only during speech and retires the helper on rende
   appHandlers.get("before-quit")();
   assert.equal(audioDucking.dispose.mock.callCount(), 4);
 });
+
+test("packaged TTS IPC returns each chunk before EOF and cancels on navigation", async (t) => {
+  const backendUrl = "http://127.0.0.1:8123";
+  const { main, ipcHandlers } = loadMainWithElectronStub({ backendUrl, isDev: false });
+  main.configureBackendIpc();
+  const window = main.createMainWindow();
+  const sender = window.webContents;
+  const event = { sender, senderFrame: sender.mainFrame };
+  const open = ipcHandlers.get("backend:tts-stream-open");
+  const read = ipcHandlers.get("backend:tts-stream-read");
+  let output;
+  const audio = new ReadableStream({ start(controller) { output = controller; } });
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    new Response(audio, { headers: { "Content-Type": "audio/mpeg" } }));
+
+  await assert.rejects(open({ sender, senderFrame: { url: sender.mainFrame.url } }, "clip", { text: "你好" }), /Untrusted/);
+  assert.equal(fetchMock.mock.callCount(), 0);
+  const opened = await open(event, "clip", { text: "你好" });
+  assert.equal(opened.contentType, "audio/mpeg");
+  assert.equal(opened.hasBody, true);
+  output.enqueue(new Uint8Array([1, 2]));
+  assert.deepEqual(new Uint8Array(await read(event, "clip")), new Uint8Array([1, 2]));
+  const [url, options] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url.href, backendUrl + "/api/tts/stream");
+  assert.equal(options.signal.aborted, false);
+
+  sender.handlers.get("did-start-navigation")({}, sender.mainFrame.url, false, true);
+  assert.equal(options.signal.aborted, true);
+  await assert.rejects(read(event, "clip"), /not ready/);
+});

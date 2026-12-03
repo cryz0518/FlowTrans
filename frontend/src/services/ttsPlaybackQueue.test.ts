@@ -17,6 +17,7 @@ function mockMediaPlayer() {
     src: "",
     volume: 1,
     duration: 0.1,
+    currentTime: 0,
     onended: null as (() => void) | null,
     onerror: null as (() => void) | null,
     play: vi.fn(async () => undefined),
@@ -119,6 +120,42 @@ describe("TtsPlaybackQueue", () => {
     await queue.drainForTest();
   });
 
+  it("appends the first MP3 segment before the stream finishes and then plays the next clip", async () => {
+    const { player } = mockMediaPlayer();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const audio = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(audio, { headers: { "Content-Type": "audio/mpeg" } }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([2]), { headers: { "Content-Type": "audio/mpeg" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const buffer = new EventTarget();
+    const appendBuffer = vi.fn(() => queueMicrotask(() => buffer.dispatchEvent(new Event("updateend"))));
+    const endOfStream = vi.fn();
+    vi.stubGlobal("MediaSource", class {
+      static isTypeSupported = () => true;
+      readyState = "open";
+      addSourceBuffer() { return Object.assign(buffer, { appendBuffer }); }
+      endOfStream() { this.readyState = "ended"; endOfStream(); }
+    });
+    const queue = new TtsPlaybackQueue();
+    queue.enqueue("event-1", "第一句");
+    queue.enqueue("event-2", "第二句");
+    source.enqueue(new Uint8Array([1]));
+
+    await vi.waitFor(() => expect(appendBuffer).toHaveBeenCalledOnce());
+    expect(player.play).toHaveBeenCalledOnce();
+    expect(endOfStream).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    source.close();
+    await vi.waitFor(() => expect(endOfStream).toHaveBeenCalledOnce());
+    player.onended?.();
+    await vi.waitFor(() => expect(endOfStream).toHaveBeenCalledTimes(2));
+    player.onended?.();
+    await queue.drainForTest();
+    expect(player.play).toHaveBeenCalledTimes(2);
+  });
+
   it("reports playback activity while audio is playing", async () => {
     const playbackControl: { release: (() => void) | null } = { release: null };
     let finishSynthesis!: (audio: TtsAudioResult) => void;
@@ -204,7 +241,7 @@ describe("TtsPlaybackQueue", () => {
     expect(playAudio).toHaveBeenCalledTimes(4);
   });
 
-  it("moves past a timed-out request even when the request ignores abort", async () => {
+  it("skips stalled older audio as soon as a newer clip is available", async () => {
     vi.useFakeTimers();
     const synthesizeTts = vi.fn((text: string, _options?: { signal?: AbortSignal }) =>
       text === "stalled" ? new Promise<TtsAudioResult>(() => undefined) : Promise.resolve(makeAudioResult(text)),
@@ -213,13 +250,29 @@ describe("TtsPlaybackQueue", () => {
     const onError = vi.fn();
     const queue = new TtsPlaybackQueue({ synthesizeTts, playAudio, onError });
     queue.enqueue("event-1", "stalled");
+    await vi.advanceTimersByTimeAsync(50);
     queue.enqueue("event-2", "ready");
 
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(400);
     await queue.drainForTest();
 
     expect(synthesizeTts.mock.calls[0][1]?.signal?.aborted).toBe(true);
-    expect(onError).toHaveBeenCalledWith(expect.stringContaining("超时"));
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("等待过久"));
+    expect(playAudio).toHaveBeenCalledOnce();
+  });
+
+  it("allows an isolated slow request to finish within the original timeout", async () => {
+    vi.useFakeTimers();
+    let complete!: (result: TtsAudioResult) => void;
+    const synthesizeTts = vi.fn(() => new Promise<TtsAudioResult>((resolve) => { complete = resolve; }));
+    const playAudio = vi.fn(async () => undefined);
+    const queue = new TtsPlaybackQueue({ synthesizeTts, playAudio });
+    queue.enqueue("event-1", "slow");
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    complete(makeAudioResult("only clip"));
+    await queue.drainForTest();
+
     expect(playAudio).toHaveBeenCalledOnce();
   });
 

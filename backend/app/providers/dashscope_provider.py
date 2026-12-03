@@ -1,7 +1,10 @@
 import asyncio
 import re
+from collections.abc import AsyncGenerator
 from contextlib import suppress
 from dataclasses import dataclass
+from queue import Empty, Full, Queue
+from threading import Event, Lock
 from time import perf_counter
 from typing import Any
 
@@ -18,6 +21,9 @@ CLAUSE_ENDINGS = ",.!?;:，。！？；：．"
 CLAUSE_CLOSERS = "\"'’”)]）】"
 CLAUSE_END = re.compile(r"""(?:[,.!?;:](?=$|[\s"'’”)\]!?.,;:])|[，。！？；：．])["'’”)\]）】]*""")
 TTS_COMPLETION_TIMEOUT_MS = 8_000
+TTS_STREAM_TIMEOUT_SECONDS = 12
+TTS_STREAM_BUFFER_CHUNKS = 32
+TTS_STREAM_MAX_CHUNK_BYTES = 128 * 1024
 
 
 class MissingDashScopeApiKey(RuntimeError):
@@ -25,6 +31,10 @@ class MissingDashScopeApiKey(RuntimeError):
 
 
 class ProviderRuntimeError(RuntimeError):
+    pass
+
+
+class UnsupportedTtsStreamFormat(ProviderRuntimeError):
     pass
 
 
@@ -94,6 +104,104 @@ class DashScopeTtsSynthesizer:
         if not isinstance(audio, bytes):
             raise ProviderRuntimeError("DashScope TTS response is invalid")
         return audio
+
+    async def stream(self, *, api_key: str, model: str, voice: str, text: str) -> AsyncGenerator[bytes, None]:
+        try:
+            import dashscope
+            from dashscope.audio.tts_v2 import AudioFormat, ResultCallback, SpeechSynthesizer
+        except ImportError as exc:
+            raise ProviderRuntimeError("dashscope package is required for CosyVoice TTS") from exc
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TTS_STREAM_TIMEOUT_SECONDS
+        audio: Queue[bytes] = Queue(maxsize=TTS_STREAM_BUFFER_CHUNKS)
+        wake = asyncio.Event()
+        done = Event()
+        stopping = Event()
+        lock = Lock()
+        failure: ProviderRuntimeError | None = None
+
+        def notify() -> None:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake.set)
+
+        def finish(error: ProviderRuntimeError | None = None) -> None:
+            nonlocal failure
+            with lock:
+                if done.is_set():
+                    return
+                failure = error
+                done.set()
+            notify()
+
+        class Callback(ResultCallback):
+            def on_data(self, data: bytes) -> None:
+                if not data or stopping.is_set() or done.is_set():
+                    return
+                try:
+                    if len(data) > TTS_STREAM_MAX_CHUNK_BYTES:
+                        raise Full
+                    audio.put_nowait(data)
+                except Full:
+                    finish(ProviderRuntimeError("DashScope TTS stream buffer is full"))
+                else:
+                    notify()
+
+            def on_complete(self) -> None:
+                finish()
+
+            def on_error(self, _message: str) -> None:
+                finish(ProviderRuntimeError("DashScope TTS stream failed"))
+
+        dashscope.api_key = api_key
+        synthesizer = SpeechSynthesizer(
+            model=model,
+            voice=voice,
+            format=AudioFormat.MP3_24000HZ_MONO_256KBPS,
+            callback=Callback(),
+        )
+
+        def close() -> None:
+            with suppress(Exception):
+                synthesizer.close()
+
+        def run() -> None:
+            try:
+                if stopping.is_set():
+                    return
+                synthesizer.streaming_call(text)
+                if not stopping.is_set():
+                    synthesizer.streaming_complete(TTS_COMPLETION_TIMEOUT_MS)
+            except Exception:
+                finish(ProviderRuntimeError("DashScope TTS stream failed"))
+            finally:
+                close()
+                if not stopping.is_set() and not done.is_set():
+                    finish(ProviderRuntimeError("DashScope TTS stream closed before completion"))
+
+        worker = loop.run_in_executor(None, run)
+        try:
+            while True:
+                wake.clear()
+                try:
+                    chunk = audio.get_nowait()
+                except Empty:
+                    if done.is_set():
+                        if not audio.empty():
+                            continue
+                        if failure is not None:
+                            raise failure
+                        return
+                    try:
+                        await asyncio.wait_for(wake.wait(), deadline - loop.time())
+                    except TimeoutError as exc:
+                        raise ProviderRuntimeError("DashScope TTS stream timed out") from exc
+                else:
+                    yield chunk
+        finally:
+            stopping.set()
+            if not worker.done():
+                await asyncio.shield(loop.run_in_executor(None, close))
 
     def _audio_format_value(self, audio_format_class: Any, audio_format: str, sample_rate: int) -> Any:
         if audio_format == "mp3" and sample_rate == 24000:
@@ -268,6 +376,50 @@ class DashScopeProvider:
                 model=self._tts_model,
                 duration_ms=elapsed_ms(started),
                 outcome="ok" if error_type is None else "error",
+                error_type=error_type,
+                usage={"input_characters": len(text)},
+                usage_source="estimate",
+            )
+
+    def stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
+        if self._tts_format != "mp3" or self._tts_sample_rate != 24000:
+            raise UnsupportedTtsStreamFormat("Streaming requires MP3 at 24000 Hz")
+        return self._stream_speech(text)
+
+    async def _stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
+        started = perf_counter()
+        first_audio_ms = None
+        outcome = "cancelled"
+        error_type = None
+        stream = self._tts_synthesizer.stream(
+            api_key=self._api_key,
+            model=self._tts_model,
+            voice=self._tts_voice,
+            text=text,
+        )
+        try:
+            async for chunk in stream:
+                if first_audio_ms is None:
+                    first_audio_ms = elapsed_ms(started)
+                yield chunk
+            if first_audio_ms is None:
+                raise ProviderRuntimeError("DashScope TTS stream returned no audio")
+            outcome = "ok"
+        except Exception as exc:
+            outcome = "error"
+            error_type = type(exc).__name__
+            raise
+        finally:
+            await stream.aclose()
+            record_event(
+                "provider_call",
+                session_id=self._session_id,
+                operation="tts",
+                model=self._tts_model,
+                duration_ms=elapsed_ms(started),
+                first_audio_ms=first_audio_ms,
+                streaming=True,
+                outcome=outcome,
                 error_type=error_type,
                 usage={"input_characters": len(text)},
                 usage_source="estimate",

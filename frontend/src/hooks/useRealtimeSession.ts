@@ -11,12 +11,18 @@ type RealtimeSessionOptions = {
   ttsVolume?: number;
 };
 
-const SPEECH_ORDER_GRACE_MS = 2500;
-
 function realtimeUrl() {
   const url = new URL("/ws/realtime", window.flowtransDesktop?.backendUrl ?? window.location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.href;
+}
+
+function hasSpeechTranslation(item: SubtitleEvent) {
+  if (!item.translated_text.trim()) return false;
+  if (item.translation_source_text !== undefined) {
+    return Boolean(item.source_text.trim()) && item.translation_source_text === item.source_text;
+  }
+  return !item.translation_pending;
 }
 
 export function useRealtimeSession(
@@ -41,16 +47,9 @@ export function useRealtimeSession(
   }));
   const ttsEnabledRef = useRef(ttsEnabled);
   const pendingSpeechRef = useRef(new Set<string>());
-  const speechWaitRef = useRef<{ eventId: string; timer: number } | null>(null);
   const finishingRef = useRef(false);
 
-  const clearSpeechWait = () => {
-    if (speechWaitRef.current) window.clearTimeout(speechWaitRef.current.timer);
-    speechWaitRef.current = null;
-  };
-
   const clearSpeech = () => {
-    clearSpeechWait();
     pendingSpeechRef.current.clear();
     playbackQueue.clear();
   };
@@ -70,37 +69,23 @@ export function useRealtimeSession(
   useEffect(() => () => {
     clientRef.current?.close();
     clientRef.current = null;
-    clearSpeechWait();
     pendingSpeechRef.current.clear();
     playbackQueue.dispose();
   }, []);
 
-  const queueReadySpeech = (subtitles: SubtitleEvent[], skipBlocked = false) => {
+  const queueReadySpeech = (subtitles: SubtitleEvent[]) => {
     const pendingSpeech = pendingSpeechRef.current;
     if (pendingSpeech.size === 0) return;
     const candidates = subtitles.filter((item) => pendingSpeech.has(item.event_id));
-    const lastReady = candidates.reduce((last, item, index) => (
-      !item.translation_pending && item.translated_text.trim() ? index : last
-    ), -1);
+    const lastReady = candidates.reduce((last, item, index) => hasSpeechTranslation(item) ? index : last, -1);
     for (const [index, item] of candidates.entries()) {
-      if (item.translation_pending) {
-        if (index >= lastReady) break;
-        if (!skipBlocked) {
-          if (speechWaitRef.current?.eventId !== item.event_id) {
-            clearSpeechWait();
-            speechWaitRef.current = {
-              eventId: item.event_id,
-              timer: window.setTimeout(() => queueReadySpeech(subtitlesRef.current, true), SPEECH_ORDER_GRACE_MS),
-            };
-          }
-          return;
-        }
-      } else if (item.translated_text.trim()) {
+      if (index <= lastReady || (!item.translation_pending && !item.translated_text.trim())) {
+        pendingSpeech.delete(item.event_id);
+      }
+      if (hasSpeechTranslation(item)) {
         playbackQueue.enqueue(item.event_id, item.translated_text, item.session_id);
       }
-      pendingSpeech.delete(item.event_id);
     }
-    clearSpeechWait();
   };
 
   const applyEvents = (events: SubtitleEvent[]) => {
@@ -120,6 +105,10 @@ export function useRealtimeSession(
             : item,
         );
       } else {
+        if (event.event_type === "final" && next.some((item) => item.event_type === "final" && item.event_id === event.event_id)) {
+          next = next.map((item) => item.event_id === event.event_id ? event : item);
+          continue;
+        }
         next = next.filter((item) => item.event_id !== event.event_id && (
           item.event_type !== "partial" || (
             event.event_type === "final" && item.utterance_id && event.utterance_id && item.utterance_id !== event.utterance_id
@@ -131,11 +120,10 @@ export function useRealtimeSession(
           pendingSpeech.add(event.event_id);
         }
       }
-
-      queueReadySpeech(next);
     }
     subtitlesRef.current = next;
     setSubtitles(next);
+    queueReadySpeech(next);
   };
 
   const connect = () => {

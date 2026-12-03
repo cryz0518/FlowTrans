@@ -1,28 +1,36 @@
-import { synthesizeTts as defaultSynthesizeTts } from "./ttsClient";
-import type { TtsAudioResult } from "./ttsClient";
+import { synthesizeTts, synthesizeTtsStream } from "./ttsClient";
 
 const PREFETCH_LIMIT = 2;
 const QUEUE_LIMIT = 4;
 const SYNTHESIS_TIMEOUT_MS = 10_000;
+const NEXT_AUDIO_GRACE_MS = 350;
 const PLAYBACK_START_TIMEOUT_MS = 3_000;
+const STREAM_MIME = "audio/mpeg";
 const SILENT_AUDIO = "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==";
 
-type Synthesis = { audio: Blob } | { error: unknown };
-type TtsPlaybackQueueItem = { text: string; sessionId?: string; synthesis?: Promise<Synthesis> };
+type SpeechAudio = Blob | ReadableStream<Uint8Array>;
+type Synthesis = { audio: SpeechAudio } | { error: unknown };
+type SpeechRequest = {
+  controller: AbortController;
+  synthesis: Promise<Synthesis>;
+  result?: Synthesis;
+};
+type TtsPlaybackQueueItem = { text: string; sessionId?: string; request?: SpeechRequest };
 
 type TtsPlaybackQueueOptions = {
-  synthesizeTts?: typeof defaultSynthesizeTts;
+  synthesizeTts?: typeof synthesizeTts;
   playAudio?: (audio: Blob, signal: AbortSignal) => Promise<void>;
   onPlaybackActiveChange?: (active: boolean) => void;
   onError?: (message: string) => void;
 };
 
 export class TtsPlaybackQueue {
-  private readonly synthesizeTts: typeof defaultSynthesizeTts;
   private readonly queuedEventIds = new Set<string>();
   private readonly queue: TtsPlaybackQueueItem[] = [];
+  private readonly requests = new Set<AbortController>();
   private run = new AbortController();
   private processing: Promise<void> | null = null;
+  private queueChanged?: () => void;
   private player: HTMLAudioElement | null = null;
   private volume = 1;
   private volumeContext: AudioContext | null = null;
@@ -30,9 +38,7 @@ export class TtsPlaybackQueue {
   private playbackActive = false;
   private unlocked = false;
 
-  constructor(private readonly options: TtsPlaybackQueueOptions = {}) {
-    this.synthesizeTts = options.synthesizeTts ?? defaultSynthesizeTts;
-  }
+  constructor(private readonly options: TtsPlaybackQueueOptions = {}) {}
 
   unlock() {
     if (this.options.playAudio || !navigator.userActivation?.isActive) {
@@ -69,14 +75,18 @@ export class TtsPlaybackQueue {
     }
     this.queue.push({ text, sessionId });
     this.prefetch(this.run.signal);
+    this.notifyQueueChange();
     this.processing ??= this.processQueue(this.run.signal);
   }
 
   clear() {
     this.run.abort();
     this.run = new AbortController();
+    for (const request of this.requests) request.abort();
+    this.requests.clear();
     this.queue.length = 0;
     this.queuedEventIds.clear();
+    this.notifyQueueChange();
     this.processing = null;
     this.setPlaybackActive(false);
   }
@@ -94,54 +104,104 @@ export class TtsPlaybackQueue {
 
   private prefetch(signal: AbortSignal) {
     for (const item of this.queue.slice(0, PREFETCH_LIMIT)) {
-      item.synthesis ??= this.synthesize(item, signal);
+      if (item.request) continue;
+      const controller = new AbortController();
+      this.requests.add(controller);
+      const synthesis = this.synthesize(item, controller);
+      const request: SpeechRequest = { controller, synthesis };
+      item.request = request;
+      void synthesis.then((result) => {
+        request.result = result;
+        if (!signal.aborted) this.notifyQueueChange();
+      });
     }
   }
 
-  private async synthesize(item: TtsPlaybackQueueItem, signal: AbortSignal): Promise<Synthesis> {
-    const request = new AbortController();
-    const abort = () => request.abort(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    const timeout = setTimeout(() => request.abort(new Error("中文语音合成超时")), SYNTHESIS_TIMEOUT_MS);
+  private notifyQueueChange() {
+    const notify = this.queueChanged;
+    this.queueChanged = undefined;
+    notify?.();
+  }
+
+  private async synthesize(item: TtsPlaybackQueueItem, controller: AbortController): Promise<Synthesis> {
+    const signal = controller.signal;
+    const timeout = setTimeout(() => controller.abort(new Error("中文语音合成超时")), SYNTHESIS_TIMEOUT_MS);
     try {
-      const result: TtsAudioResult = await waitForAbort(
-        this.synthesizeTts(item.text, { sessionId: item.sessionId, signal: request.signal }),
-        request.signal,
-      );
-      return { audio: result.audio };
+      const options = { sessionId: item.sessionId, signal };
+      const audio = !this.options.synthesizeTts && typeof MediaSource !== "undefined" &&
+        MediaSource.isTypeSupported(STREAM_MIME)
+        ? synthesizeTtsStream(item.text, options)
+        : (this.options.synthesizeTts ?? synthesizeTts)(item.text, options).then((result) => result.audio);
+      return { audio: await waitForAbort(audio, signal) };
     } catch (error) {
       return { error };
     } finally {
       clearTimeout(timeout);
-      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  private releaseRequest(request: SpeechRequest) {
+    request.controller.abort();
+    this.requests.delete(request.controller);
+  }
+
+  private async nextRequest(signal: AbortSignal) {
+    while (!signal.aborted && this.queue.length) {
+      const [item, next] = this.queue;
+      const request = item.request;
+      if (request?.result) return request;
+      const nextRequest = next?.request;
+      const later = nextRequest?.result;
+      if (nextRequest && later && "error" in later) {
+        this.releaseRequest(nextRequest);
+        this.queue.splice(1, 1);
+        this.prefetch(signal);
+        this.reportError("中文语音合成失败", later.error);
+      } else if (request && later) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, NEXT_AUDIO_GRACE_MS);
+          void request.synthesis.then(() => { clearTimeout(timer); resolve(); });
+        });
+        if (signal.aborted) return;
+        if (!request.result) {
+          this.releaseRequest(request);
+          this.queue.shift();
+          this.prefetch(signal);
+          this.options.onError?.("中文播报等待过久，已跳过较早的待播字幕");
+        }
+      } else {
+        await new Promise<void>((resolve) => { this.queueChanged = resolve; });
+      }
     }
   }
 
   private async processQueue(signal: AbortSignal) {
     try {
       while (!signal.aborted && this.queue.length > 0) {
-        const item = this.queue[0];
-        const result = await (item.synthesis ??= this.synthesize(item, signal));
-        if (signal.aborted) return;
-        if ("audio" in result) {
-          try {
-            if (this.options.playAudio) {
-              this.setPlaybackActive(true);
-              await waitForAbort(this.options.playAudio(result.audio, signal), signal);
-            } else {
-              await this.playBlobAudio(result.audio, signal);
-            }
-          } catch (error) {
-            if (!signal.aborted) this.reportError("中文音频播放失败", error);
-          } finally {
-            if (!signal.aborted) this.setPlaybackActive(false);
-          }
-        } else {
-          this.reportError("中文语音合成失败", result.error);
-        }
-        if (signal.aborted) return;
+        const request = await this.nextRequest(signal);
+        const result = request?.result;
+        if (signal.aborted || !request || !result) return;
         this.queue.shift();
         this.prefetch(signal);
+        if ("error" in result) {
+          this.releaseRequest(request);
+          this.reportError("中文语音合成失败", result.error);
+          continue;
+        }
+        const playbackSignal = request.controller.signal;
+        try {
+          if (this.options.playAudio && !("getReader" in result.audio)) {
+            this.setPlaybackActive(true);
+            await waitForAbort(this.options.playAudio(result.audio, playbackSignal), playbackSignal);
+          } else {
+            await this.playAudioSource(result.audio, playbackSignal);
+          }
+        } catch (error) {
+          if (!signal.aborted) this.reportError("中文音频播放失败", error);
+        } finally {
+          this.releaseRequest(request);
+          if (!signal.aborted) this.setPlaybackActive(false);
+        }
       }
     } finally {
       if (!signal.aborted) this.processing = null;
@@ -219,26 +279,35 @@ export class TtsPlaybackQueue {
     if (context && context.state !== "closed") void context.close().catch(() => undefined);
   }
 
-  private async playBlobAudio(audio: Blob, signal: AbortSignal) {
+  private async playAudioSource(audio: SpeechAudio, signal: AbortSignal) {
     const player = this.player ??= new Audio();
     this.prepareVolume(player);
-    const url = URL.createObjectURL(audio);
+    const stream = "getReader" in audio ? { audio, source: new MediaSource() } : null;
+    const url = URL.createObjectURL(stream?.source ?? (audio as Blob));
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const done = new Promise<void>((resolve, reject) => {
+        let playing = false;
+        const watchForEnd = () => {
+          if (!playing || signal.aborted || (stream && stream.source.readyState !== "ended")) return;
+          clearTimeout(timeout);
+          const remaining = Number.isFinite(player.duration) ? Math.max(0, player.duration - player.currentTime) : 30;
+          timeout = setTimeout(() => reject(new Error("中文音频播放未正常结束")),
+            Math.min(remaining * 1_000 + 3_000, 120_000));
+        };
         timeout = setTimeout(() => reject(new Error("中文音频播放启动超时")), PLAYBACK_START_TIMEOUT_MS);
         player.onended = () => resolve();
         player.onerror = () => reject(new Error("无法解码音频"));
         player.src = url;
+        if (stream) {
+          void appendMp3(stream.source, stream.audio, signal).then(watchForEnd, reject);
+        }
         void player.play().then(() => {
           clearTimeout(timeout);
           if (!signal.aborted && player.src === url) {
+            playing = true;
             this.setPlaybackActive(true);
-            const expectedDuration = Number.isFinite(player.duration) ? player.duration * 1_000 : 30_000;
-            timeout = setTimeout(
-              () => reject(new Error("中文音频播放未正常结束")),
-              Math.min(expectedDuration + 3_000, 120_000),
-            );
+            watchForEnd();
           }
         }, reject);
       });
@@ -256,14 +325,57 @@ export class TtsPlaybackQueue {
   }
 }
 
-function waitForAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const abort = () => {
-      signal.removeEventListener("abort", abort);
-      reject(signal.reason);
+async function appendMp3(source: MediaSource, audio: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = audio.getReader();
+  try {
+    if (source.readyState !== "open") await waitForMediaEvent(source, "sourceopen", signal);
+    const buffer = source.addSourceBuffer(STREAM_MIME);
+    while (true) {
+      const { value, done } = await waitForAbort(reader.read(), signal, PLAYBACK_START_TIMEOUT_MS);
+      if (done) break;
+      buffer.appendBuffer(new Uint8Array(value));
+      await waitForMediaEvent(buffer, "updateend", signal);
+    }
+    if (source.readyState === "open") source.endOfStream();
+  } finally {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+function waitForMediaEvent(target: EventTarget, event: string, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      target.removeEventListener(event, ready);
+      target.removeEventListener("error", failed);
+      signal.removeEventListener("abort", stopped);
     };
+    const ready = () => { cleanup(); resolve(); };
+    const failed = () => { cleanup(); reject(new Error("无法解码音频")); };
+    const stopped = () => { cleanup(); reject(signal.reason); };
+    target.addEventListener(event, ready, { once: true });
+    target.addEventListener("error", failed, { once: true });
+    signal.addEventListener("abort", stopped, { once: true });
+    if (signal.aborted) stopped();
+  });
+}
+
+function waitForAbort<T>(promise: Promise<T>, signal: AbortSignal, timeoutMs?: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener("abort", abort);
+      clearTimeout(timer);
+    };
+    const fail = (error: unknown) => {
+      cleanup();
+      reject(error);
+    };
+    const abort = () => fail(signal.reason);
+    const timer = timeoutMs === undefined ? undefined : setTimeout(
+      () => fail(new Error("语音音频流等待超时")), timeoutMs,
+    );
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
-    void promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    void promise.then((value) => { cleanup(); resolve(value); }, fail);
   });
 }
