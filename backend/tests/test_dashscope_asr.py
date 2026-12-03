@@ -4,6 +4,7 @@ import asyncio
 import pytest
 from websockets.exceptions import ConnectionClosedError
 
+from app.core.session_usage import close_session_usage, start_session_usage
 from app.providers.dashscope_asr import (
     AsrTranscript,
     DashScopeAsrSession,
@@ -200,7 +201,7 @@ async def test_asr_rejects_audio_when_upstream_closes_before_session_update(monk
             raise ConnectionClosedError(None, None)
 
     records = []
-    monkeypatch.setattr("app.providers.dashscope_asr.record_event", lambda name, **fields: records.append(fields))
+    monkeypatch.setattr("app.core.session_usage.record_event", lambda name, **fields: records.append(fields))
     websocket = ClosingSocket()
     session = DashScopeAsrSession(api_key="test-key", model="test-model", connect=FakeConnector(websocket))
 
@@ -278,6 +279,7 @@ async def test_asr_session_receives_transcript_separately() -> None:
 async def test_asr_finish_drains_final_transcript_and_records_submitted_audio(monkeypatch) -> None:
     events: list[dict] = []
     monkeypatch.setattr("app.providers.dashscope_asr.record_event", lambda name, **fields: events.append(fields))
+    monkeypatch.setattr("app.core.session_usage.record_event", lambda name, **fields: events.append(fields))
     websocket = FakeAsrWebSocket(
         messages=[
             {"type": "session.created", "session": {"id": "upstream-session"}},
@@ -288,16 +290,22 @@ async def test_asr_finish_drains_final_transcript_and_records_submitted_audio(mo
     )
     session = DashScopeAsrSession(api_key="test-key", model="qwen3-asr-flash-realtime", connect=FakeConnector(websocket))
     session.session_id = "local-session"
-    await session.append_audio(bytes(3200), "audio/pcm;rate=16000;channels=1")
-    await session.finish()
+    owner = start_session_usage("local-session")
+    try:
+        await session.append_audio(bytes(3200), "audio/pcm;rate=16000;channels=1")
+        await session.finish()
 
-    assert websocket.sent[-1]["type"] == "session.finish"
-    assert websocket.sent[-1]["event_id"]
-    assert not session.finished
-    assert await session.receive_transcript() == AsrTranscript(text="Meeting content", is_final=True)
-    assert await session.receive_transcript() is None
-    assert session.finished
-    await session.close()
+        assert websocket.sent[-1]["type"] == "session.finish"
+        assert websocket.sent[-1]["event_id"]
+        assert not session.finished
+        assert await session.receive_transcript() == AsrTranscript(text="Meeting content", is_final=True)
+        assert await session.receive_transcript() is None
+        assert session.finished
+        assert owner.snapshot()["estimated_cost_cny"] == pytest.approx(0.000033)
+        assert owner.snapshot()["cost_complete"] is True
+    finally:
+        await session.close()
+        close_session_usage("local-session", owner)
     await session.close()
 
     failed_event, transcript_event, usage_event = events

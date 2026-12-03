@@ -39,6 +39,25 @@ button {
   color: #5d6679;
 }
 
+.translation-stats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px 24px;
+  margin: 0 0 16px;
+  text-align: right;
+}
+
+.translation-stats dt {
+  color: #5d6679;
+  font-size: 12px;
+}
+
+.translation-stats dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
 .status-bar {
   display: flex;
   align-items: center;

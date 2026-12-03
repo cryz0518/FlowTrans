@@ -49,6 +49,21 @@ describe("translationHistory", () => {
     expect(loadTranslationHistory()).toEqual([]);
   });
 
+  it("loads old records and retains captions when optional usage values are invalid", () => {
+    const legacy = createTranslationHistoryRecord({ subtitles: [subtitle], id: "old" })!;
+    const statsOnly = createTranslationHistoryRecord({
+      subtitles: [], id: "empty", durationMs: 0,
+      usage: { total_tokens: 0, tokens_complete: true, estimated_cost_cny: 0, cost_complete: true },
+    })!;
+    localStorage.setItem(storageKey, JSON.stringify([
+      legacy,
+      { ...legacy, id: "bad-stats", durationMs: -1, usage: { total_tokens: -3, tokens_complete: true } },
+      statsOnly,
+    ]));
+
+    expect(loadTranslationHistory()).toEqual([legacy, { ...legacy, id: "bad-stats" }, statsOnly]);
+  });
+
   it("persists changes without touching meeting minutes and retains the previous value on failure", () => {
     const record = createTranslationHistoryRecord({ subtitles: [subtitle], id: "record-1" })!;
     const meetingKey = "flowtrans.meetingMinutesHistory.v1";

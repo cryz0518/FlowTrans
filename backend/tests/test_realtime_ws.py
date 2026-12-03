@@ -13,6 +13,8 @@ from app.providers.dashscope_provider import DashScopeProvider, DashScopeProvide
 from app.providers.fake_provider import FakeProvider
 from app.ws.realtime import _stream_recognized_subtitles, _stream_transcripts
 
+EMPTY_USAGE = {"total_tokens": 0, "tokens_complete": True, "estimated_cost_cny": 0, "cost_complete": True}
+
 
 def make_payload(chunk_index: int = 0) -> dict:
     return {
@@ -299,7 +301,7 @@ def test_realtime_finish_drains_final_subtitles_and_closes_provider(monkeypatch)
         final = websocket.receive_json()["events"][0]
         assert final["event_type"] == "final"
         assert final["source_text"] == "The last sentence"
-        assert websocket.receive_json() == {"type": "session_finished"}
+        assert websocket.receive_json() == {"type": "session_finished", "usage": EMPTY_USAGE}
 
     assert provider.session_id == "session-a"
     assert provider.audio_chunks == [b"abc", b"abc"]
@@ -310,7 +312,7 @@ def test_realtime_finish_without_audio_returns_terminal_message(monkeypatch) -> 
     monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: FakeProvider())
     with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
         websocket.send_json({"type": "finish"})
-        assert websocket.receive_json() == {"type": "session_finished"}
+        assert websocket.receive_json() == {"type": "session_finished", "usage": EMPTY_USAGE}
 
 
 def test_realtime_reports_background_failure_without_waiting_for_more_audio(monkeypatch) -> None:
@@ -626,19 +628,30 @@ def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypat
             self.closed = True
 
     def translate(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == "https://example.invalid/translate"
+        assert str(request.url) == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
         prompt = json.loads(request.content)["messages"][1]["content"]
         source = prompt.splitlines()[-1]
         translations = {"On the way out,": "临走时", "On the way out, we met.": "临走时我们见面了。"}
-        return httpx.Response(200, json={"output": {"text": translations[source]}})
+        return httpx.Response(200, json={
+            "output": {"text": translations[source]},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+    class TtsSynthesizer:
+        def synthesize(self, **kwargs) -> bytes:
+            assert kwargs["text"] == "你好"
+            return b"audio"
 
     asr = FinishingAsr()
     with httpx.Client(transport=httpx.MockTransport(translate)) as http_client:
-        provider = DashScopeProvider(
-            "test-key", http_client=http_client, asr_session=asr, text_endpoint="https://example.invalid/translate"
-        )
+        provider = DashScopeProvider("test-key", http_client=http_client, asr_session=asr)
         monkeypatch.setattr("app.ws.realtime.create_provider", lambda settings: provider)
-        with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
+        monkeypatch.setattr("dashscope.base_websocket_api_url", "wss://dashscope.aliyuncs.com/api-ws/v1/inference")
+        monkeypatch.setattr(
+            "app.api.tts.create_provider", lambda settings: DashScopeProvider("test-key", tts_synthesizer=TtsSynthesizer()),
+        )
+        client = TestClient(create_app())
+        with client.websocket_connect("/ws/realtime") as websocket:
             websocket.send_json(make_payload())
             assert websocket.receive_json()["type"] == "audio_chunk_accepted"
             partial = websocket.receive_json()["events"][0]
@@ -646,6 +659,8 @@ def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypat
             assert partial["source_text"] == "On the way out, draft"
             assert preview["replaces_event_id"] == partial["event_id"]
             assert preview["translation_source_text"] == "On the way out,"
+            speech = client.post("/api/tts/synthesize", json={"text": "你好", "session_id": "session-a"})
+            assert speech.content == b"audio"
             websocket.send_json({"type": "finish"})
             final = websocket.receive_json()["events"][0]
             revision = websocket.receive_json()["events"][0]
@@ -656,6 +671,12 @@ def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypat
             assert revision["replaces_event_id"] == final["event_id"]
             assert revision["translated_text"] == "临走时我们见面了。"
             assert revision["translation_source_text"] == final["source_text"]
-            assert websocket.receive_json() == {"type": "session_finished"}
+            assert websocket.receive_json() == {
+                "type": "session_finished",
+                "usage": {
+                    "total_tokens": 30, "tokens_complete": True, "estimated_cost_cny": 0.000427,
+                    "cost_complete": True,
+                },
+            }
 
     assert asr.closed

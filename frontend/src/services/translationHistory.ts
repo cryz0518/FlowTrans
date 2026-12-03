@@ -1,4 +1,4 @@
-import type { SubtitleEvent } from "../types/events";
+import { parseSessionUsage, type SessionUsage, type SubtitleEvent } from "../types/events";
 
 const STORAGE_KEY = "flowtrans.translationHistory.v1";
 
@@ -7,31 +7,39 @@ export type TranslationHistoryRecord = {
   title: string;
   createdAt: string;
   subtitles: SubtitleEvent[];
+  durationMs?: number;
+  usage?: SessionUsage;
 };
 
 type CreateTranslationHistoryRecordInput = {
   subtitles: SubtitleEvent[];
   id?: string;
   now?: Date;
+  durationMs?: number;
+  usage?: SessionUsage;
 };
 
 export function createTranslationHistoryRecord({
   subtitles,
   id,
   now = new Date(),
+  durationMs,
+  usage,
 }: CreateTranslationHistoryRecordInput): TranslationHistoryRecord | null {
   const snapshot = subtitles.filter(hasText).map((subtitle) => ({ ...subtitle, translation_pending: false }));
   const first = snapshot[0];
-  if (!first) {
+  const stats = recordStats(durationMs, usage);
+  if (!first && stats.durationMs === undefined && stats.usage === undefined) {
     return null;
   }
 
-  const title = first.translated_text.trim() || first.source_text.trim();
+  const title = first ? first.translated_text.trim() || first.source_text.trim() : "翻译记录";
   return {
     id: id ?? crypto.randomUUID(),
     title: Array.from(title).slice(0, 32).join(""),
     createdAt: now.toISOString(),
     subtitles: snapshot,
+    ...stats,
   };
 }
 
@@ -49,8 +57,11 @@ export function loadTranslationHistory(): TranslationHistoryRecord[] {
         continue;
       }
       const subtitles = value.subtitles.filter(isStoredSubtitle);
-      if (subtitles.length) {
-        records.set(value.id, { id: value.id, title: value.title, createdAt: value.createdAt, subtitles });
+      const stats = recordStats(value.durationMs, value.usage);
+      if (subtitles.length || (value.subtitles.length === 0 && (stats.durationMs !== undefined || stats.usage))) {
+        records.set(value.id, {
+          id: value.id, title: value.title, createdAt: value.createdAt, subtitles, ...stats,
+        });
       }
     }
     return [...records.values()];
@@ -67,11 +78,26 @@ function hasText(subtitle: SubtitleEvent): boolean {
   return Boolean(subtitle.source_text.trim() || subtitle.translated_text.trim());
 }
 
-function isHistoryRecord(value: unknown): value is Omit<TranslationHistoryRecord, "subtitles"> & { subtitles: unknown[] } {
+function recordStats(duration: unknown, candidateUsage: unknown) {
+  const durationMs = typeof duration === "number" && Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined;
+  const usage = parseSessionUsage(candidateUsage);
+  return {
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(usage ? { usage } : {}),
+  };
+}
+
+type StoredRecord = Pick<TranslationHistoryRecord, "id" | "title" | "createdAt"> & {
+  subtitles: unknown[];
+  durationMs?: unknown;
+  usage?: unknown;
+};
+
+function isHistoryRecord(value: unknown): value is StoredRecord {
   if (typeof value !== "object" || value === null) {
     return false;
   }
-  const record = value as Partial<TranslationHistoryRecord>;
+  const record = value as Partial<StoredRecord>;
   return typeof record.id === "string" && record.id.trim().length > 0 &&
     typeof record.title === "string" && record.title.trim().length > 0 &&
     typeof record.createdAt === "string" && Number.isFinite(Date.parse(record.createdAt)) &&

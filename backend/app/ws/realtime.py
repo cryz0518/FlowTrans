@@ -7,6 +7,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from app.core.config import get_settings
+from app.core.session_usage import SessionUsage, close_session_usage, start_session_usage
 from app.core.telemetry import elapsed_ms, record_event
 from app.models.events import AudioChunkIn
 from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError, DashScopeAsrStartupError
@@ -244,6 +245,7 @@ async def realtime(websocket: WebSocket) -> None:
     provider = None
     stream_task = None
     session_id = None
+    session_usage = SessionUsage()
     first_subtitle = True
     finishing = asyncio.Event()
     outcome = "disconnected"
@@ -260,7 +262,7 @@ async def realtime(websocket: WebSocket) -> None:
                     async with asyncio.timeout(FINISH_TIMEOUT_SECONDS):
                         await provider.finish_audio()
                         await stream_task
-                await websocket.send_json({"type": "session_finished"})
+                await websocket.send_json({"type": "session_finished", "usage": session_usage.snapshot()})
                 outcome = "ok"
                 return
 
@@ -270,6 +272,7 @@ async def realtime(websocket: WebSocket) -> None:
                     raise ValueError("session_id cannot change on a realtime connection")
                 accepted = ingest.accept_chunk(chunk)
                 if session_id is None:
+                    session_usage = start_session_usage(chunk.session_id)
                     session_id = chunk.session_id
                     if hasattr(provider, "set_session_id"):
                         provider.set_session_id(session_id)
@@ -333,6 +336,8 @@ async def realtime(websocket: WebSocket) -> None:
                         if inspect.isawaitable(close_result):
                             await close_result
                 finally:
+                    if session_id is not None:
+                        close_session_usage(session_id, session_usage)
                     state = store.get_session(session_id) if session_id is not None else None
                     record_event(
                         "realtime_session",
