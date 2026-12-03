@@ -10,11 +10,17 @@ from app.core.config import get_settings
 from app.core.telemetry import elapsed_ms, record_event
 from app.models.events import AudioChunkIn
 from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError, DashScopeAsrStartupError
-from app.providers.dashscope_provider import MissingDashScopeApiKey, ProviderRuntimeError
+from app.providers.dashscope_provider import (
+    DashScopeProviderResult,
+    MissingDashScopeApiKey,
+    ProviderRuntimeError,
+    matches_translation_prefix,
+)
 from app.providers.factory import create_provider
 from app.services.audio_ingest import AudioIngestService
 from app.services.session_store import SessionStore
 from app.services.subtitle_pipeline import SubtitlePipeline
+from app.services.subtitle_segmentation import SubtitleSegmenter
 
 router = APIRouter()
 FINISH_TIMEOUT_SECONDS = 5
@@ -82,13 +88,15 @@ async def _stream_recognized_subtitles(
     finals: asyncio.Queue[tuple[dict, AsrTranscript, float]] = asyncio.Queue(maxsize=FINAL_TRANSLATION_BACKLOG)
     partial_ready = asyncio.Event()
     latest_partial: tuple[dict, AsrTranscript] | None = None
-    translated_partial: tuple[str | None, str, str] = (None, "", "")
+    translated_partial: tuple[str | None, DashScopeProviderResult | None] = (None, None)
+    segmenter = SubtitleSegmenter()
 
-    async def translate(event: dict, transcript: AsrTranscript, previous_source: str = "") -> tuple[str | None, str | None]:
+    async def translate(
+        event: dict, transcript: AsrTranscript, previous_source: str = ""
+    ) -> tuple[DashScopeProviderResult | None, str | None]:
         try:
-            text = await provider.translate_transcript(transcript, previous_source=previous_source)
-            reason = "根据完整语句修正翻译" if transcript.is_final else None
-            return text, reason
+            result = await provider.translate_transcript(transcript, previous_source=previous_source)
+            return result, result.reason if result else None
         except ProviderRuntimeError as exc:
             record_event(
                 "realtime_translation_failed",
@@ -98,33 +106,38 @@ async def _stream_recognized_subtitles(
                 outcome="error",
                 error_type=type(exc).__name__,
             )
-            return "", "翻译失败"
+            return None, "翻译失败"
 
-    async def send_translation(event: dict, text: str, reason: str | None, *, translated_event_id: str) -> None:
+    async def send_translation(
+        event: dict, result: DashScopeProviderResult | None, reason: str | None, *, translated_event_id: str
+    ) -> None:
         revision = {
             **event,
             "event_id": f"{translated_event_id}-translation",
             "event_type": "revision",
             "source_text": "",
-            "translated_text": text,
+            "translated_text": result.translated_text if result else "",
             "replaces_event_id": event["event_id"],
             "translation_pending": False,
             "reason": reason,
         }
+        revision.pop("translation_source_text", None)
+        if result:
+            revision["translation_source_text"] = result.source_text
         await _send_subtitles(websocket, [revision], first=False)
 
     async def translate_finals() -> None:
         while True:
             event, transcript, recognized_at = await finals.get()
             try:
-                text, reason = await translate(event, transcript)
-                await send_translation(event, text or "", reason, translated_event_id=event["event_id"])
+                result, reason = await translate(event, transcript)
+                await send_translation(event, result, reason, translated_event_id=event["event_id"])
                 record_event(
                     "realtime_final_translation_sent",
                     session_id=session_id,
                     replaces_event_id=event["event_id"],
                     duration_ms=elapsed_ms(recognized_at),
-                    outcome="ok" if text else "error",
+                    outcome="ok" if result else "error",
                 )
             finally:
                 finals.task_done()
@@ -137,20 +150,22 @@ async def _stream_recognized_subtitles(
             if latest_partial is None or finishing.is_set():
                 continue
             event, transcript = latest_partial
-            utterance_id, previous_source, previous_text = translated_partial
-            if utterance_id != event["utterance_id"] or not transcript.text.casefold().startswith(previous_source.casefold()):
-                previous_source = previous_text = ""
+            utterance_id, previous = translated_partial
+            if utterance_id != event["utterance_id"] or (previous and not matches_translation_prefix(transcript.text, previous.source_text)):
+                previous = None
 
-            text, reason = await translate(event, transcript, previous_source)
+            result, reason = await translate(event, transcript, previous.source_text if previous else "")
             if latest_partial is None or finishing.is_set():
                 continue
             target, latest = latest_partial
-            if target["utterance_id"] != event["utterance_id"] or not latest.text.casefold().startswith(transcript.text.casefold()):
+            if target["utterance_id"] != event["utterance_id"]:
                 continue
-            if text:
-                translated_partial = (event["utterance_id"], transcript.text, text)
-            if target is event or text:
-                await send_translation(target, text or previous_text, reason, translated_event_id=event["event_id"])
+            if target is not event and (not result or not matches_translation_prefix(latest.text, result.source_text)):
+                continue
+            if result:
+                translated_partial = (event["utterance_id"], result)
+            if result or reason:
+                await send_translation(target, result or previous, reason, translated_event_id=event["event_id"])
 
     try:
         async with asyncio.TaskGroup() as group:
@@ -170,29 +185,29 @@ async def _stream_recognized_subtitles(
                         continue
 
                     recognized_at = perf_counter()
-                    utterance_id = f"asr:{transcript.item_id}" if transcript.item_id else f"local:{utterance}"
-                    cached_utterance, cached_source, cached_text = translated_partial
-                    carries_translation = (
-                        not transcript.is_final
-                        and utterance_id == cached_utterance
-                        and transcript.text.casefold().startswith(cached_source.casefold())
-                    )
-                    event = _subtitle_event(
-                        session_id, sequence, transcript.text, cached_text if carries_translation else "",
-                        is_final=transcript.is_final,
-                    )
-                    event.update(translation_pending=True, utterance_id=utterance_id)
-                    if transcript.is_final and latest_partial is not None and latest_partial[0]["utterance_id"] == utterance_id:
-                        latest_partial = None
-                    await _send_subtitles(websocket, [event], first=sequence == 0)
-                    sequence += 1
-                    if transcript.is_final:
-                        utterance += 1
-                        # Pause ASR reads if both workers and the bounded final queue are full.
-                        await finals.put((event, transcript, recognized_at))
-                    else:
-                        latest_partial = (event, transcript)
-                        partial_ready.set()
+                    for segment in segmenter.push(transcript):
+                        utterance_id = f"asr:{segment.item_id}" if segment.item_id else f"local:{utterance}"
+                        cached_utterance, cached = translated_partial
+                        if utterance_id != cached_utterance or (cached and not matches_translation_prefix(segment.text, cached.source_text)):
+                            cached = None
+                        event = _subtitle_event(
+                            session_id, sequence, segment.text, cached.translated_text if cached else "",
+                            is_final=segment.is_final,
+                        )
+                        event.update(translation_pending=bool(segment.text), utterance_id=utterance_id)
+                        if cached:
+                            event["translation_source_text"] = cached.source_text
+                        if (segment.is_final or not segment.text) and latest_partial is not None and latest_partial[0]["utterance_id"] == utterance_id:
+                            latest_partial = None
+                        await _send_subtitles(websocket, [event], first=sequence == 0)
+                        sequence += 1
+                        if segment.is_final:
+                            utterance += 1
+                            # Pause ASR reads if both workers and the bounded final queue are full.
+                            await finals.put((event, segment, recognized_at))
+                        elif segment.text:
+                            latest_partial = (event, segment)
+                            partial_ready.set()
                 partial_worker.cancel()
                 await finals.join()
             finally:

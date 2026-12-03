@@ -16,10 +16,10 @@ def test_settings_default_dashscope_asr_endpoint_is_mainland() -> None:
     assert settings.dashscope_asr_endpoint == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 
 
-def test_settings_default_realtime_text_model_is_turbo() -> None:
+def test_settings_default_realtime_text_model_is_flash() -> None:
     settings = Settings(_env_file=None)
 
-    assert settings.dashscope_realtime_text_model == "qwen-turbo"
+    assert settings.dashscope_realtime_text_model == "qwen-flash"
 
 
 def test_settings_default_cosyvoice_tts_config() -> None:

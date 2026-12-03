@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 
 import httpx
 import pytest
@@ -8,7 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.main import create_app
 from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSessionError, DashScopeAsrStartupError
-from app.providers.dashscope_provider import DashScopeProvider, ProviderRuntimeError
+from app.providers.dashscope_provider import DashScopeProvider, DashScopeProviderResult, ProviderRuntimeError
 from app.providers.fake_provider import FakeProvider
 from app.ws.realtime import _stream_recognized_subtitles, _stream_transcripts
 
@@ -406,11 +407,11 @@ class ControlledTranslations:
         self.asr_finished = transcript is None
         return transcript
 
-    async def translate_transcript(self, transcript: AsrTranscript, *, previous_source: str = "") -> str:
+    async def translate_transcript(self, transcript: AsrTranscript, *, previous_source: str = "") -> DashScopeProviderResult:
         reply = asyncio.get_running_loop().create_future()
         self.replies[transcript.text] = reply
         self.started.put_nowait((transcript.text, previous_source))
-        return await reply
+        return DashScopeProviderResult(transcript.text, await reply, transcript.is_final)
 
     async def next_request(self) -> tuple[str, str]:
         return await asyncio.wait_for(self.started.get(), 1)
@@ -425,6 +426,25 @@ class CapturingSubtitleSocket:
 
     async def next_event(self) -> dict:
         return await asyncio.wait_for(self.events.get(), 1)
+
+
+@pytest.mark.asyncio
+async def test_partial_waits_without_empty_failure_revision_when_translation_is_skipped() -> None:
+    class WaitingForMoreWords(ControlledTranslations):
+        async def translate_transcript(self, transcript: AsrTranscript, *, previous_source: str = "") -> None:
+            self.started.put_nowait((transcript.text, previous_source))
+
+    provider = WaitingForMoreWords()
+    socket = CapturingSubtitleSocket()
+    stream = asyncio.create_task(_stream_recognized_subtitles(socket, provider, "session-a", asyncio.Event()))
+    try:
+        provider.transcripts.put_nowait(AsrTranscript("I", False, "first"))
+        assert (await socket.next_event())["translation_pending"] is True
+        assert await provider.next_request() == ("I", "")
+        assert socket.events.empty()
+    finally:
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -491,6 +511,7 @@ async def test_partial_translation_coalesces_and_can_update_current_turn() -> No
         approximation = await socket.next_event()
         assert approximation["replaces_event_id"] == latest["event_id"]
         assert approximation["translated_text"] == "这里是"
+        assert approximation["translation_source_text"] == "Here is"
         assert await provider.next_request() == ("Here is some more text", "Here is")
 
         provider.transcripts.put_nowait(AsrTranscript("Here is a new sentence", False, "new"))
@@ -507,6 +528,79 @@ async def test_partial_translation_coalesces_and_can_update_current_turn() -> No
         await asyncio.gather(stream, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["", "Then we left"])
+async def test_confirmed_segments_translate_before_asr_completes_without_repeating_the_item(tail: str) -> None:
+    class FinalOnlyTranslations(ControlledTranslations):
+        async def translate_transcript(
+            self, transcript: AsrTranscript, *, previous_source: str = ""
+        ) -> DashScopeProviderResult | None:
+            if transcript.is_final:
+                return await super().translate_transcript(transcript, previous_source=previous_source)
+            return None
+
+    provider = FinalOnlyTranslations()
+    socket = CapturingSubtitleSocket()
+    stream = asyncio.create_task(_stream_recognized_subtitles(socket, provider, "session-a", asyncio.Event()))
+
+    async def complete_translation(event: dict, source: str, translated: str) -> None:
+        assert event["event_type"] == "final"
+        assert event["source_text"] == source
+        assert event["translation_pending"] is True
+        assert await provider.next_request() == (source, "")
+        provider.replies[source].set_result(translated)
+        revision = await socket.next_event()
+        assert revision["replaces_event_id"] == event["event_id"]
+        assert revision["translated_text"] == translated
+        assert revision["translation_pending"] is False
+
+    try:
+        legacy = "This is the older protocol. Keep its final together."
+        provider.transcripts.put_nowait(AsrTranscript(legacy, True, "legacy"))
+        await complete_translation(await socket.next_event(), legacy, "旧协议的完整句子。")
+
+        first = "We started,"
+        second = "then we stopped."
+        draft = f"{first} {second}"
+        provider.transcripts.put_nowait(AsrTranscript(draft, False, "item", confirmed_text="We started"))
+        speculative = await socket.next_event()
+        assert speculative["event_type"] == "partial"
+        assert speculative["source_text"] == draft
+        assert provider.started.empty()
+
+        provider.transcripts.put_nowait(AsrTranscript(draft, False, "item", confirmed_text=first))
+        comma = await socket.next_event()
+        period_preview = await socket.next_event()
+        assert comma["utterance_id"] == speculative["utterance_id"]
+        assert period_preview["event_type"] == "partial"
+        assert period_preview["source_text"] == second
+        assert period_preview["utterance_id"] != comma["utterance_id"]
+        await complete_translation(comma, first, "我们开始了，")
+
+        full_text = f"{draft} {tail}".strip()
+        provider.transcripts.put_nowait(AsrTranscript(full_text, False, "item", confirmed_text=draft))
+        period = await socket.next_event()
+        assert period["utterance_id"] == period_preview["utterance_id"]
+        if tail:
+            tail_preview = await socket.next_event()
+            assert tail_preview["event_type"] == "partial"
+            assert tail_preview["source_text"] == tail
+        await complete_translation(period, second, "后来我们停了。")
+
+        provider.transcripts.put_nowait(AsrTranscript(full_text, True, "item"))
+        if tail:
+            final_tail = await socket.next_event()
+            assert final_tail["utterance_id"] == tail_preview["utterance_id"]
+            await complete_translation(final_tail, tail, "然后我们离开了。")
+        provider.transcripts.put_nowait(None)
+        await asyncio.wait_for(stream, 1)
+        assert provider.started.empty()
+        assert socket.events.empty()
+    finally:
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
+
+
 def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypatch) -> None:
     class FinishingAsr:
         connected = True
@@ -517,10 +611,10 @@ def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypat
             self.transcripts: asyncio.Queue[AsrTranscript | None] = asyncio.Queue()
 
         async def append_audio(self, audio: bytes, mime_type: str) -> None:
-            pass
+            self.transcripts.put_nowait(AsrTranscript("On the way out, draft", False, "last"))
 
         async def finish(self) -> None:
-            self.transcripts.put_nowait(AsrTranscript("On the way out", True, "last"))
+            self.transcripts.put_nowait(AsrTranscript("On the way out, we met.", True, "last"))
             self.transcripts.put_nowait(None)
 
         async def receive_transcript(self) -> AsrTranscript | None:
@@ -533,7 +627,10 @@ def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypat
 
     def translate(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "https://example.invalid/translate"
-        return httpx.Response(200, json={"output": {"text": "临走时"}})
+        prompt = json.loads(request.content)["messages"][1]["content"]
+        source = prompt.splitlines()[-1]
+        translations = {"On the way out,": "临走时", "On the way out, we met.": "临走时我们见面了。"}
+        return httpx.Response(200, json={"output": {"text": translations[source]}})
 
     asr = FinishingAsr()
     with httpx.Client(transport=httpx.MockTransport(translate)) as http_client:
@@ -544,13 +641,21 @@ def test_dashscope_websocket_finishes_after_final_translation_revision(monkeypat
         with TestClient(create_app()).websocket_connect("/ws/realtime") as websocket:
             websocket.send_json(make_payload())
             assert websocket.receive_json()["type"] == "audio_chunk_accepted"
+            partial = websocket.receive_json()["events"][0]
+            preview = websocket.receive_json()["events"][0]
+            assert partial["source_text"] == "On the way out, draft"
+            assert preview["replaces_event_id"] == partial["event_id"]
+            assert preview["translation_source_text"] == "On the way out,"
             websocket.send_json({"type": "finish"})
             final = websocket.receive_json()["events"][0]
             revision = websocket.receive_json()["events"][0]
-            assert final["source_text"] == "On the way out"
+            assert final["source_text"] == "On the way out, we met."
             assert final["translation_pending"] is True
+            assert final["translated_text"] == "临走时"
+            assert final["translation_source_text"] == "On the way out,"
             assert revision["replaces_event_id"] == final["event_id"]
-            assert revision["translated_text"] == "临走时"
+            assert revision["translated_text"] == "临走时我们见面了。"
+            assert revision["translation_source_text"] == final["source_text"]
             assert websocket.receive_json() == {"type": "session_finished"}
 
     assert asr.closed

@@ -8,6 +8,7 @@ export type SubtitleEvent = {
   utterance_id?: string;
   source_text: string;
   translated_text: string;
+  translation_source_text?: string;
   translation_pending?: boolean;
   replaces_event_id: string | null;
   reason: string | null;

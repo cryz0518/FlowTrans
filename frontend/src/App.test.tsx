@@ -24,7 +24,7 @@ function createDesktopApiMock(overrides: Partial<FlowTransDesktopApi> = {}): Flo
   };
 }
 
-function installAudioMocks() {
+function installAudioMocks(restrictOwnAudio?: boolean) {
   const processor = {
     connect: vi.fn(),
     disconnect: vi.fn(),
@@ -33,7 +33,10 @@ function installAudioMocks() {
   const source = { connect: vi.fn(), disconnect: vi.fn() };
   const stream = {
     getTracks: () => [{ stop: vi.fn() }],
-    getAudioTracks: () => [{ stop: vi.fn() }],
+    getAudioTracks: () => [{
+      stop: vi.fn(),
+      getSettings: () => ({ restrictOwnAudio, deviceId: restrictOwnAudio ? "loopbackWithoutChrome" : "loopback" }),
+    }],
   };
 
   vi.stubGlobal(
@@ -43,7 +46,7 @@ function installAudioMocks() {
       createMediaStreamSource = vi.fn(() => source);
       createScriptProcessor = vi.fn(() => processor);
       destination = {};
-      close = vi.fn();
+      close = vi.fn(async () => {});
     },
   );
   vi.stubGlobal("navigator", {
@@ -91,8 +94,66 @@ describe("App", () => {
     render(<App />);
 
     expect(screen.getByRole("heading", { name: "FlowTrans" })).toBeInTheDocument();
-    expect(screen.getAllByRole("button")).toHaveLength(5);
+    expect(screen.getByRole("button", { name: "新建记录" })).toBeInTheDocument();
     expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(screen.getByRole("slider", { name: "中文播报音量" })).toHaveValue("100");
+    expect(screen.queryByRole("slider", { name: "播报时系统音量" })).not.toBeInTheDocument();
+  });
+
+  it.each([true, false])("balances Windows playback and gates system PCM according to track isolation (%s)", async (isolated) => {
+    const processor = installAudioMocks(isolated);
+    const sockets = installRealtimeMocks();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]))));
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = () => "blob:tts";
+      static revokeObjectURL = vi.fn();
+    });
+    let player: HTMLMediaElement | undefined;
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (this: HTMLMediaElement) {
+      player = this;
+    });
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const setSystemPlaybackVolume = vi.fn(async () => undefined);
+    window.flowtransDesktop = createDesktopApiMock({ setSystemPlaybackVolume });
+    const firstApp = render(<App />);
+    await act(async () => {
+      fireEvent.change(screen.getByRole("slider", { name: "中文播报音量" }), { target: { value: "150" } });
+      fireEvent.change(screen.getByRole("slider", { name: "播报时系统音量" }), { target: { value: "40" } });
+    });
+    firstApp.unmount();
+
+    render(<App />);
+    expect(screen.getByRole("slider", { name: "中文播报音量" })).toHaveValue("150");
+    expect(screen.getByRole("slider", { name: "播报时系统音量" })).toHaveValue("40");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "系统音频" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "中文语音" }));
+      fireEvent.click(screen.getByRole("button", { name: "开始" }));
+    });
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, false);
+    const sendCapturedPcm = () => act(() => processor.onaudioprocess?.({
+      inputBuffer: { numberOfChannels: 1, getChannelData: () => new Float32Array(2560) },
+    } as unknown as AudioProcessingEvent));
+    sendCapturedPcm();
+    expect(sockets[0].send).toHaveBeenCalledTimes(1);
+
+    await act(async () => sockets[0].receive({ type: "subtitle_events", events: [{
+      session_id: "audio", event_id: "audio-1", event_type: "final", source_text: "Hello",
+      translated_text: "你好", replaces_event_id: null, reason: null,
+    }] }));
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, true);
+    sendCapturedPcm();
+    expect(sockets[0].send).toHaveBeenCalledTimes(isolated ? 2 : 1);
+
+    await act(async () => player?.dispatchEvent(new Event("ended")));
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, false);
+    sendCapturedPcm();
+    expect(sockets[0].send.mock.calls.map(([data]) => JSON.parse(data).chunk_index)).toEqual(
+      isolated ? [0, 1, 2] : [0, 1],
+    );
+
+    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "中文语音" })));
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(100, false);
   });
 
   it("opens and closes the desktop floating subtitle window", () => {
@@ -110,6 +171,68 @@ describe("App", () => {
 
     expect(openFloatingWindow).toHaveBeenCalledOnce();
     expect(closeFloatingWindow).toHaveBeenCalledOnce();
+  });
+
+  it("unchecks the floating toggle when its window closes", () => {
+    let notifyClosed: (() => void) | undefined;
+    window.flowtransDesktop = createDesktopApiMock({
+      onFloatingWindowClosed: (listener) => {
+        notifyClosed = listener;
+        return vi.fn();
+      },
+    });
+    render(<App />);
+
+    const floatingToggle = screen.getByRole("checkbox", { name: "desktop-floating-translation" });
+    fireEvent.click(floatingToggle);
+    expect(floatingToggle).toBeChecked();
+    act(() => notifyClosed?.());
+    expect(floatingToggle).not.toBeChecked();
+  });
+
+  it("saves recordings, reopens and renames them, and starts with empty subtitles", async () => {
+    const processor = installAudioMocks();
+    const sockets = installRealtimeMocks();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const firstApp = render(<App />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始" })));
+    act(() => {
+      processor.onaudioprocess?.({
+        inputBuffer: { numberOfChannels: 1, getChannelData: () => new Float32Array(3200) },
+      } as unknown as AudioProcessingEvent);
+    });
+    const { session_id } = JSON.parse(sockets[0].send.mock.calls[0][0]);
+    await act(async () => {
+      sockets[0].receive({ type: "subtitle_events", events: [{
+        session_id, event_id: "original", event_type: "final", source_text: "Earlier meeting",
+        translated_text: "上次会议", replaces_event_id: null, reason: null,
+      }] });
+      fireEvent.click(screen.getByRole("button", { name: "停止" }));
+      sockets[0].receive({ type: "session_finished" });
+    });
+    expect(screen.getByText("Earlier meeting")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重命名 上次会议" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "记录名称" }), { target: { value: "我的会议" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建记录" }));
+    expect(screen.queryByText("Earlier meeting")).not.toBeInTheDocument();
+
+    firstApp.unmount();
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^我的会议\s/ }));
+    expect(screen.getByText("Earlier meeting")).toBeInTheDocument();
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始" })));
+    expect(screen.queryByText("Earlier meeting")).not.toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "停止" }));
+      sockets[1].receive({ type: "session_finished" });
+    });
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "删除 我的会议" }));
+    expect(screen.getByText("暂无翻译记录")).toBeInTheDocument();
+    expect(localStorage.getItem("flowtrans.translationHistory.v1")).toBe("[]");
   });
 
   it("syncs realtime control state and handles floating window start and stop commands", async () => {
@@ -237,6 +360,23 @@ describe("App", () => {
     expect(generateMeetingMinutes).toHaveBeenCalledWith([subtitle], { sessionId: subtitle.session_id });
     expect(screen.getByText(/已生成/)).toBeInTheDocument();
     expect(screen.getByRole("complementary", { name: "历史会议纪要" })).toHaveTextContent("会议纪要");
+  });
+
+  it("uses the full English and omits an archived clause preview when generating minutes", async () => {
+    const preview: SubtitleEvent = {
+      event_id: "sentence", session_id: "record", event_type: "final", source_text: "I see, let's begin.",
+      translated_text: "我明白了", translation_source_text: "I see,", translation_pending: false,
+      replaces_event_id: null, reason: null,
+    };
+    localStorage.setItem("flowtrans.translationHistory.v1", JSON.stringify([{
+      id: "record", title: "部分译文", createdAt: "2026-12-02T11:00:00Z", subtitles: [preview],
+    }]));
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^部分译文\s/ }));
+    fireEvent.click(screen.getByRole("button", { name: "会议纪要" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "生成会议纪要" })));
+
+    expect(generateMeetingMinutes).toHaveBeenCalledWith([{ ...preview, translated_text: "" }], { sessionId: "record" });
   });
 
   it("loads local meeting minutes history with bilingual transcript pairs", () => {

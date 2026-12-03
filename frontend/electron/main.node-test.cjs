@@ -2,9 +2,10 @@ const assert = require("node:assert/strict");
 const Module = require("node:module");
 const test = require("node:test");
 
-function loadMainWithElectronStub(backendConfig) {
+function loadMainWithElectronStub(backendConfig, audioDucking) {
   const windows = [];
   const ipcHandlers = new Map();
+  const appHandlers = new Map();
   class BrowserWindowStub {
     constructor(options) {
       this.options = options;
@@ -13,8 +14,11 @@ function loadMainWithElectronStub(backendConfig) {
       this.webContents = {
         mainFrame: { url: "" },
         sentMessages: [],
+        handlers: new Map(),
         openDevTools() {},
-        on() {},
+        on(event, handler) {
+          this.handlers.set(event, handler);
+        },
         send(channel, payload) {
           this.sentMessages.push({ channel, payload });
         },
@@ -24,7 +28,7 @@ function loadMainWithElectronStub(backendConfig) {
 
     loadURL(url) {
       this.loadedUrl = url;
-      this.webContents.mainFrame.url = url;
+      this.webContents.mainFrame.url = new URL(url).href;
     }
 
     on(event, handler) {
@@ -53,7 +57,10 @@ function loadMainWithElectronStub(backendConfig) {
     BrowserWindow: BrowserWindowStub,
     app: {
       whenReady: () => ({ then() {} }),
-      on() {},
+      getAppMetrics: () => [{ pid: process.pid }, { pid: process.pid + 1 }],
+      on(event, handler) {
+        appHandlers.set(event, handler);
+      },
       quit() {},
     },
     desktopCapturer: {
@@ -80,6 +87,9 @@ function loadMainWithElectronStub(backendConfig) {
     if (request === "./backendConfig.cjs" && backendConfig) {
       return backendConfig;
     }
+    if (request === "./audioDucking.cjs" && audioDucking) {
+      return { createAudioDucking: () => audioDucking };
+    }
     return originalLoad.call(this, request, parent, isMain);
   };
   const modulePath = require.resolve("./main.cjs");
@@ -87,7 +97,7 @@ function loadMainWithElectronStub(backendConfig) {
   const main = require("./main.cjs");
   Module._load = originalLoad;
 
-  return { main, windows, ipcHandlers };
+  return { main, windows, ipcHandlers, appHandlers };
 }
 
 test("createFloatingWindow creates an always-on-top resizable subtitle window", () => {
@@ -150,6 +160,37 @@ test("configureFloatingWindowIpc forwards control state and commands between win
   ]);
 });
 
+test("floating window reports native and IPC closes to the main window", async () => {
+  const { main, ipcHandlers, windows } = loadMainWithElectronStub();
+  main.configureFloatingWindowIpc();
+  const mainWindow = main.createMainWindow();
+  const floating = main.createFloatingWindow();
+
+  floating.close();
+  await ipcHandlers.get("floating:open")();
+  assert.notEqual(windows[2], floating);
+  await ipcHandlers.get("floating:close")();
+
+  assert.deepEqual(mainWindow.webContents.sentMessages.map(({ channel }) => channel), ["floating:closed", "floating:closed"]);
+});
+
+test("floating renderer resync receives subtitle and control data already sent by the main window", async () => {
+  const { main, ipcHandlers } = loadMainWithElectronStub();
+  main.configureFloatingWindowIpc();
+  const snapshot = { current: null };
+  const state = { isRunning: true, ttsEnabled: true };
+  await ipcHandlers.get("floating:subtitles")({}, snapshot);
+  await ipcHandlers.get("floating:control-state")({}, state);
+
+  const sender = main.createFloatingWindow().webContents;
+  await ipcHandlers.get("floating:sync")({ sender, senderFrame: sender.mainFrame });
+
+  assert.deepEqual(sender.sentMessages, [
+    { channel: "floating:subtitles", payload: snapshot },
+    { channel: "floating:control-state", payload: state },
+  ]);
+});
+
 test("backend IPC accepts only the packaged main frame and preserves HTTP responses", async (t) => {
   const backendUrl = "http://127.0.0.1:8123";
   const { main, ipcHandlers } = loadMainWithElectronStub({ backendUrl, isDev: false });
@@ -184,12 +225,83 @@ test("backend IPC accepts only the packaged main frame and preserves HTTP respon
   const result = await summarize(event, { subtitles: [] });
   assert.equal(result.status, 502);
   assert.deepEqual(JSON.parse(new TextDecoder().decode(result.body)), { detail: "Provider unavailable" });
-  const [[ttsUrl, ttsOptions], [minutesUrl]] = fetchMock.mock.calls.map((call) => call.arguments);
+  const [[ttsUrl, ttsOptions], [minutesUrl, minutesOptions]] = fetchMock.mock.calls.map((call) => call.arguments);
   assert.equal(ttsUrl.origin, backendUrl);
   assert.equal(minutesUrl.origin, backendUrl);
   assert.equal(ttsUrl.pathname, "/api/tts/synthesize");
   assert.equal(minutesUrl.pathname, "/api/meeting-minutes/generate");
   assert.equal(ttsOptions.method, "POST");
   assert.equal(ttsOptions.redirect, "error");
+  assert(ttsOptions.signal instanceof AbortSignal);
+  assert.equal(minutesOptions.signal, undefined);
   assert.deepEqual(JSON.parse(ttsOptions.body), body);
+});
+
+test("Windows audio IPC ducks only during speech and retires the helper on renderer loss", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const audioDucking = {
+    prepare: t.mock.fn(),
+    set: t.mock.fn(),
+    dispose: t.mock.fn(),
+  };
+  const { main, ipcHandlers, appHandlers } = loadMainWithElectronStub({
+    isDev: true, devServerUrl: "http://localhost:5173", backendUrl: "http://127.0.0.1:8123",
+  }, audioDucking);
+  main.configureSystemPlaybackIpc();
+  const window = main.createMainWindow();
+  const sender = window.webContents;
+  const event = { sender, senderFrame: sender.mainFrame };
+  const changeVolume = ipcHandlers.get("audio:system-volume");
+
+  assert(window.options.webPreferences.additionalArguments.includes("--flowtrans-system-volume"));
+  await assert.rejects(changeVolume({ sender, senderFrame: { url: sender.mainFrame.url } }, 40, true), /Untrusted/);
+  await assert.rejects(changeVolume(event, 101, true), /Invalid/);
+  await changeVolume(event, 40, false);
+  assert.equal(audioDucking.prepare.mock.callCount(), 1);
+  await changeVolume(event, 40, true);
+  await changeVolume(event, 100, false);
+  assert.deepEqual(audioDucking.set.mock.calls.map(({ arguments: args }) => args), [
+    [100, []],
+    [40, [process.pid, process.pid + 1]],
+    [100, []],
+  ]);
+
+  sender.handlers.get("did-start-navigation")({}, sender.mainFrame.url, true, true);
+  assert.equal(audioDucking.dispose.mock.callCount(), 0);
+  sender.handlers.get("did-start-navigation")({}, sender.mainFrame.url, false, true);
+  sender.handlers.get("render-process-gone")();
+  window.close();
+  appHandlers.get("before-quit")();
+  assert.equal(audioDucking.dispose.mock.callCount(), 4);
+});
+
+test("packaged TTS IPC returns each chunk before EOF and cancels on navigation", async (t) => {
+  const backendUrl = "http://127.0.0.1:8123";
+  const { main, ipcHandlers } = loadMainWithElectronStub({ backendUrl, isDev: false });
+  main.configureBackendIpc();
+  const window = main.createMainWindow();
+  const sender = window.webContents;
+  const event = { sender, senderFrame: sender.mainFrame };
+  const open = ipcHandlers.get("backend:tts-stream-open");
+  const read = ipcHandlers.get("backend:tts-stream-read");
+  let output;
+  const audio = new ReadableStream({ start(controller) { output = controller; } });
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    new Response(audio, { headers: { "Content-Type": "audio/mpeg" } }));
+
+  await assert.rejects(open({ sender, senderFrame: { url: sender.mainFrame.url } }, "clip", { text: "你好" }), /Untrusted/);
+  assert.equal(fetchMock.mock.callCount(), 0);
+  const opened = await open(event, "clip", { text: "你好" });
+  assert.equal(opened.contentType, "audio/mpeg");
+  assert.equal(opened.hasBody, true);
+  output.enqueue(new Uint8Array([1, 2]));
+  assert.deepEqual(new Uint8Array(await read(event, "clip")), new Uint8Array([1, 2]));
+  const [url, options] = fetchMock.mock.calls[0].arguments;
+  assert.equal(url.href, backendUrl + "/api/tts/stream");
+  assert.equal(options.signal.aborted, false);
+
+  sender.handlers.get("did-start-navigation")({}, sender.mainFrame.url, false, true);
+  assert.equal(options.signal.aborted, true);
+  await assert.rejects(read(event, "clip"), /not ready/);
 });

@@ -62,8 +62,15 @@ button {
 
 .workbench {
   display: grid;
-  grid-template-columns: 280px 1fr;
+  grid-template-columns: 280px minmax(0, 1fr);
   gap: 16px;
+}
+
+.workbench-sidebar {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
 }
 
 .panel {
@@ -366,6 +373,26 @@ button {
   gap: 8px;
   min-height: 40px;
   color: #334155;
+}
+
+.volume-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 3px 8px;
+  font-size: 0.875rem;
+  color: #334155;
+}
+
+.volume-row input {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin: 0;
+  accent-color: #2563eb;
+}
+
+.volume-error {
+  font-size: 0.875rem;
+  color: #b91c1c;
 }
 
 @media (max-width: 760px) {

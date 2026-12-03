@@ -29,20 +29,33 @@ export function FloatingSubtitleWindow({ initialSnapshot = emptySnapshot }: Prop
   const [segmentIndex, setSegmentIndex] = useState(0);
 
   useEffect(() => {
-    return window.flowtransDesktop?.onFloatingSubtitles((nextSnapshot) => {
-      setSnapshot(nextSnapshot);
+    const desktop = window.flowtransDesktop;
+    const unsubscribeSubtitles = desktop?.onFloatingSubtitles((next) => {
+      setSnapshot((previous) => {
+        const waitsWithoutPair = next.current && !next.current.translationFailed && !next.current.translatedText.trim();
+        const current = previous.current;
+        const wouldShowOlderPair = current && next.current?.displayKey !== current.displayKey &&
+          next.pendingDisplayKeys?.includes(current.displayKey);
+        if (next.sessionId && next.sessionId === previous.sessionId && current?.translatedText.trim() &&
+            (waitsWithoutPair || wouldShowOlderPair)) {
+          return previous;
+        }
+        return next;
+      });
     });
-  }, []);
-
-  useEffect(() => {
-    return window.flowtransDesktop?.onFloatingControlState((nextState) => {
+    const unsubscribeControls = desktop?.onFloatingControlState((nextState) => {
       setControlState(nextState);
     });
+    void desktop?.requestFloatingState?.();
+    return () => {
+      unsubscribeSubtitles?.();
+      unsubscribeControls?.();
+    };
   }, []);
 
   useEffect(() => {
     setSegmentIndex(0);
-  }, [snapshot.current?.displayKey]);
+  }, [displayMode, snapshot.current?.displayKey]);
 
   const close = () => {
     void window.flowtransDesktop?.closeFloatingWindow();
@@ -58,8 +71,8 @@ export function FloatingSubtitleWindow({ initialSnapshot = emptySnapshot }: Prop
   };
 
   const current = snapshot.current;
-  const sourceLines = current ? splitSubtitleLines(current.sourceText, 31) : [];
-  const translationSegments = current ? splitSubtitleSegments(current.translatedText || "翻译中...", 18) : [];
+  const translation = current?.translatedText || (current?.translationFailed ? "翻译失败" : "翻译中...");
+  const translationSegments = displayMode === "translation" && current ? splitSubtitleSegments(translation, 18) : [];
   const activeTranslationSegment = translationSegments[Math.min(segmentIndex, translationSegments.length - 1)] ?? "";
   const translationLines = activeTranslationSegment ? splitSubtitleLines(activeTranslationSegment, 18) : [];
 
@@ -146,17 +159,11 @@ export function FloatingSubtitleWindow({ initialSnapshot = emptySnapshot }: Prop
           <p className="floating-empty">等待字幕同步</p>
         ) : (
           <article className="floating-current-subtitle">
-            {displayMode === "bilingual" ? (
-              <p className="floating-source">
-                {sourceLines.map((line) => (
-                  <span key={line}>{line}</span>
-                ))}
-              </p>
-            ) : null}
+            {displayMode === "bilingual" && current.sourceText && <p className="floating-source">{current.sourceText}</p>}
             <p className="floating-translation" style={{ color: textColor, fontSize }}>
-              {translationLines.map((line) => (
-                <span key={line}>{line}</span>
-              ))}
+              {displayMode === "bilingual"
+                ? <span>{translation}</span>
+                : translationLines.map((line, index) => <span key={index}>{line}</span>)}
             </p>
           </article>
         )}
