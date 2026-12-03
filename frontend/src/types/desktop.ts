@@ -23,6 +23,7 @@ export type FloatingControlCommand = "start" | "stop" | { type: "tts"; enabled: 
 
 export type FlowTransDesktopApi = {
   backendUrl?: string;
+  setSystemPlaybackVolume?: (percent: number, playing: boolean) => Promise<void>;
   openFloatingWindow: () => Promise<void>;
   closeFloatingWindow: () => Promise<void>;
   sendFloatingSubtitles: (snapshot: FloatingSubtitleSnapshot) => Promise<void>;

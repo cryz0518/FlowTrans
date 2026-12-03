@@ -43,7 +43,7 @@ function installAudioMocks() {
       createMediaStreamSource = vi.fn(() => source);
       createScriptProcessor = vi.fn(() => processor);
       destination = {};
-      close = vi.fn();
+      close = vi.fn(async () => {});
     },
   );
   vi.stubGlobal("navigator", {
@@ -93,6 +93,51 @@ describe("App", () => {
     expect(screen.getByRole("heading", { name: "FlowTrans" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "新建记录" })).toBeInTheDocument();
     expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(screen.getByRole("slider", { name: "中文播报音量" })).toHaveValue("100");
+    expect(screen.queryByRole("slider", { name: "播报时系统音量" })).not.toBeInTheDocument();
+  });
+
+  it("remembers Windows audio levels and ducks system audio only while speaking", async () => {
+    installAudioMocks();
+    const sockets = installRealtimeMocks();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]))));
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = () => "blob:tts";
+      static revokeObjectURL = vi.fn();
+    });
+    let player: HTMLMediaElement | undefined;
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (this: HTMLMediaElement) {
+      player = this;
+    });
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const setSystemPlaybackVolume = vi.fn(async () => undefined);
+    window.flowtransDesktop = createDesktopApiMock({ setSystemPlaybackVolume });
+    const firstApp = render(<App />);
+    await act(async () => {
+      fireEvent.change(screen.getByRole("slider", { name: "中文播报音量" }), { target: { value: "150" } });
+      fireEvent.change(screen.getByRole("slider", { name: "播报时系统音量" }), { target: { value: "40" } });
+    });
+    firstApp.unmount();
+
+    render(<App />);
+    expect(screen.getByRole("slider", { name: "中文播报音量" })).toHaveValue("150");
+    expect(screen.getByRole("slider", { name: "播报时系统音量" })).toHaveValue("40");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "中文语音" }));
+      fireEvent.click(screen.getByRole("button", { name: "开始" }));
+    });
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, false);
+
+    await act(async () => sockets[0].receive({ type: "subtitle_events", events: [{
+      session_id: "audio", event_id: "audio-1", event_type: "final", source_text: "Hello",
+      translated_text: "你好", replaces_event_id: null, reason: null,
+    }] }));
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, true);
+    await act(async () => player?.dispatchEvent(new Event("ended")));
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, false);
+
+    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "中文语音" })));
+    expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(100, false);
   });
 
   it("opens and closes the desktop floating subtitle window", () => {

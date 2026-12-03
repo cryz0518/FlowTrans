@@ -4,6 +4,9 @@ const backendUrl = process.argv.findLast((argument) => argument.startsWith(backe
 
 contextBridge.exposeInMainWorld("flowtransDesktop", {
   backendUrl,
+  ...(process.argv.includes("--flowtrans-system-volume") && {
+    setSystemPlaybackVolume: (percent, playing) => ipcRenderer.invoke("audio:system-volume", percent, playing),
+  }),
   openFloatingWindow: () => ipcRenderer.invoke("floating:open"),
   closeFloatingWindow: () => ipcRenderer.invoke("floating:close"),
   sendFloatingSubtitles: (snapshot) => ipcRenderer.invoke("floating:subtitles", snapshot),

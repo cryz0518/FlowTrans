@@ -6,10 +6,15 @@ type Props = {
   inputSource: InputSource;
   isConnected: boolean;
   ttsEnabled: boolean;
+  ttsVolume: number;
+  systemVolume?: number;
+  audioBalanceError: string | null;
   floatingEnabled?: boolean;
   desktopControlsAvailable?: boolean;
   onSourceChange: (source: InputSource) => void;
   onTtsChange: (enabled: boolean) => void;
+  onTtsVolumeChange: (volume: number) => void;
+  onSystemVolumeChange: (volume: number) => void;
   onFloatingChange?: (enabled: boolean) => void;
   onTranslationOpen: () => void;
   onMeetingMinutesOpen: () => void;
@@ -21,10 +26,15 @@ export function ControlPanel({
   inputSource,
   isConnected,
   ttsEnabled,
+  ttsVolume,
+  systemVolume,
+  audioBalanceError,
   floatingEnabled = false,
   desktopControlsAvailable = false,
   onSourceChange,
   onTtsChange,
+  onTtsVolumeChange,
+  onSystemVolumeChange,
   onFloatingChange,
   onTranslationOpen,
   onMeetingMinutesOpen,
@@ -60,6 +70,35 @@ export function ControlPanel({
           onChange={(event) => onTtsChange(event.target.checked)}
         />
       </label>
+      <label className="volume-row">
+        <span>中文播报音量</span>
+        <span aria-hidden="true">{ttsVolume}%</span>
+        <input
+          type="range"
+          min={0}
+          max={200}
+          step={5}
+          value={ttsVolume}
+          aria-valuetext={`${ttsVolume}%`}
+          onChange={(event) => onTtsVolumeChange(event.target.valueAsNumber)}
+        />
+      </label>
+      {systemVolume !== undefined && (
+        <label className="volume-row">
+          <span>播报时系统音量</span>
+          <span aria-hidden="true">{systemVolume}%</span>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            step={5}
+            value={systemVolume}
+            aria-valuetext={`${systemVolume}%`}
+            onChange={(event) => onSystemVolumeChange(event.target.valueAsNumber)}
+          />
+        </label>
+      )}
+      {audioBalanceError && <span className="volume-error" role="status">{audioBalanceError}</span>}
       {desktopControlsAvailable ? (
         <label className="toggle-row">
           <Captions size={18} />

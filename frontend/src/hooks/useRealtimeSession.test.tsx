@@ -9,6 +9,8 @@ vi.mock("../services/ttsPlaybackQueue", () => {
   const TtsPlaybackQueue = vi.fn(() => ({
     enqueue: vi.fn(),
     clear: vi.fn(),
+    setVolume: vi.fn(),
+    dispose: vi.fn(),
   }));
   return { TtsPlaybackQueue };
 });
@@ -40,6 +42,19 @@ describe("useRealtimeSession", () => {
   beforeEach(() => {
     MockWebSocket.instances = [];
     vi.mocked(TtsPlaybackQueue).mockClear();
+  });
+
+  it("updates speech volume without rebuilding the playback queue", () => {
+    const { rerender, unmount } = renderHook(({ ttsVolume }) => useRealtimeSession(undefined, { ttsVolume }), {
+      initialProps: { ttsVolume: 100 },
+    });
+    const queue = vi.mocked(TtsPlaybackQueue).mock.results[0].value;
+    rerender({ ttsVolume: 160 });
+
+    expect(TtsPlaybackQueue).toHaveBeenCalledOnce();
+    expect(queue.setVolume).toHaveBeenLastCalledWith(160);
+    unmount();
+    expect(queue.dispose).toHaveBeenCalledOnce();
   });
 
   it("stores final subtitles and applies revisions", () => {

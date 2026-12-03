@@ -1,8 +1,10 @@
 const { BrowserWindow, app, desktopCapturer, ipcMain, session } = require("electron");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { createAudioDucking } = require("./audioDucking.cjs");
 const { backendUrl, isDev, devServerUrl, openDevTools } = require("./backendConfig.cjs");
 
+const audioDucking = process.platform === "win32" ? createAudioDucking() : null;
 let mainWindow = null;
 let floatingWindow = null;
 let floatingSubtitles;
@@ -32,11 +34,18 @@ function createMainWindow() {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      additionalArguments: [`--flowtrans-backend-url=${backendUrl}`],
+      additionalArguments: [
+        `--flowtrans-backend-url=${backendUrl}`,
+        ...(audioDucking ? ["--flowtrans-system-volume"] : []),
+      ],
     },
   });
 
   attachWindowDiagnostics(mainWindow);
+  mainWindow.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) audioDucking?.dispose();
+  });
+  mainWindow.webContents.on("render-process-gone", () => audioDucking?.dispose());
   const url = appUrl();
   console.log(`[main] loading ${url}`);
   mainWindow.loadURL(url);
@@ -44,6 +53,7 @@ function createMainWindow() {
     mainWindow.webContents.openDevTools({ mode: "detach" });
   }
   mainWindow.on("closed", () => {
+    audioDucking?.dispose();
     mainWindow = null;
     floatingSubtitles = undefined;
     floatingControlState = undefined;
@@ -164,6 +174,25 @@ function configureBackendIpc() {
   ipcMain.handle("backend:meeting-minutes", (event, body) => postBackend(event, "/api/meeting-minutes/generate", body));
 }
 
+function configureSystemPlaybackIpc() {
+  if (!audioDucking) return;
+  ipcMain.handle("audio:system-volume", async ({ sender, senderFrame }, percent, playing) => {
+    if (!senderFrame || sender !== mainWindow?.webContents ||
+        senderFrame !== sender.mainFrame || senderFrame.url !== new URL(appUrl()).href) {
+      throw new Error("Untrusted sender for system audio request");
+    }
+    if (!Number.isInteger(percent) || percent < 0 || percent > 100 || typeof playing !== "boolean") {
+      throw new Error("Invalid system audio request");
+    }
+    if (playing && percent < 100) {
+      const excludePids = [...new Set([process.pid, ...app.getAppMetrics().map(({ pid }) => pid)])];
+      await audioDucking.set(percent, excludePids);
+    } else {
+      await Promise.all([audioDucking.set(100, []), percent < 100 && audioDucking.prepare()]);
+    }
+  });
+}
+
 function attachWindowDiagnostics(window) {
   window.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl) => {
     console.error(`[main] failed to load ${validatedUrl}: ${errorCode} ${errorDescription}`);
@@ -182,6 +211,7 @@ app.whenReady().then(() => {
   configureMediaPermissions();
   configureFloatingWindowIpc();
   configureBackendIpc();
+  configureSystemPlaybackIpc();
   createMainWindow();
 
   app.on("activate", () => {
@@ -215,6 +245,7 @@ function configureMediaPermissions() {
   });
 }
 
+app.on("before-quit", () => audioDucking?.dispose());
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     app.quit();
@@ -227,6 +258,7 @@ module.exports = {
   configureBackendIpc,
   configureMediaPermissions,
   configureFloatingWindowIpc,
+  configureSystemPlaybackIpc,
   createMainWindow,
   createFloatingWindow,
   floatingWindowUrl,

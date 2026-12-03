@@ -375,6 +375,26 @@ button {
   color: #334155;
 }
 
+.volume-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 3px 8px;
+  font-size: 0.875rem;
+  color: #334155;
+}
+
+.volume-row input {
+  grid-column: 1 / -1;
+  width: 100%;
+  margin: 0;
+  accent-color: #2563eb;
+}
+
+.volume-error {
+  font-size: 0.875rem;
+  color: #b91c1c;
+}
+
 @media (max-width: 760px) {
   .workbench {
     grid-template-columns: 1fr;

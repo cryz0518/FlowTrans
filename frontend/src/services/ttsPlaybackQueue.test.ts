@@ -15,6 +15,7 @@ function makeAudioResult(label: string): TtsAudioResult {
 function mockMediaPlayer() {
   const player = {
     src: "",
+    volume: 1,
     duration: 0.1,
     onended: null as (() => void) | null,
     onerror: null as (() => void) | null,
@@ -277,5 +278,81 @@ describe("TtsPlaybackQueue", () => {
     expect(player.pause).toHaveBeenCalledOnce();
     expect(onPlaybackActiveChange.mock.calls).toEqual([[true], [false]]);
     expect(onError).toHaveBeenCalledWith(expect.stringContaining("未正常结束"));
+  });
+
+  it("uses native volume when Web Audio is unavailable and leaves system audio active while muted", async () => {
+    const { player } = mockMediaPlayer();
+    vi.stubGlobal("AudioContext", undefined);
+    vi.stubGlobal("webkitAudioContext", undefined);
+    const onPlaybackActiveChange = vi.fn();
+    const queue = new TtsPlaybackQueue({ synthesizeTts: async () => makeAudioResult("spoken"), onPlaybackActiveChange });
+    queue.setVolume(40);
+    queue.enqueue("event-1", "spoken");
+    await vi.waitFor(() => expect(onPlaybackActiveChange).toHaveBeenCalledWith(true));
+    expect(player.volume).toBe(0.4);
+
+    queue.setVolume(140);
+    expect(player.volume).toBe(1);
+    queue.setVolume(-5);
+    expect(player.volume).toBe(0);
+    expect(onPlaybackActiveChange).toHaveBeenLastCalledWith(false);
+    queue.setVolume(50);
+    expect(player.volume).toBe(0.5);
+    expect(onPlaybackActiveChange).toHaveBeenLastCalledWith(true);
+
+    player.onended?.();
+    await queue.drainForTest();
+  });
+
+  it("resumes one gain and compressor chain, updates live, and releases it on dispose", async () => {
+    const { player } = mockMediaPlayer();
+    const gain = { gain: { value: 1 }, connect: vi.fn() };
+    const compressor = {
+      threshold: { value: -24 },
+      knee: { value: 30 },
+      ratio: { value: 12 },
+      attack: { value: 0.003 },
+      release: { value: 0.25 },
+      connect: vi.fn(),
+    };
+    const source = { connect: vi.fn() };
+    const context = {
+      state: "suspended" as AudioContextState,
+      destination: {},
+      createGain: vi.fn(() => gain),
+      createDynamicsCompressor: vi.fn(() => compressor),
+      createMediaElementSource: vi.fn(() => source),
+      resume: vi.fn(async () => { context.state = "running"; }),
+      close: vi.fn(async () => { context.state = "closed"; }),
+    };
+    vi.stubGlobal("AudioContext", vi.fn(function Context() { return context; }));
+    vi.stubGlobal("navigator", { userActivation: { isActive: false } });
+    const queue = new TtsPlaybackQueue({ synthesizeTts: async () => makeAudioResult("spoken") });
+    queue.setVolume(150);
+    queue.enqueue("event-1", "spoken");
+    await vi.waitFor(() => expect(player.play).toHaveBeenCalledOnce());
+    expect(context.createMediaElementSource).not.toHaveBeenCalled();
+    expect(player.volume).toBe(1);
+
+    vi.stubGlobal("navigator", { userActivation: { isActive: true } });
+    queue.unlock();
+    await vi.waitFor(() => expect(gain.gain.value).toBe(1.5));
+    expect(context.resume).toHaveBeenCalledOnce();
+    expect(context.createMediaElementSource).toHaveBeenCalledWith(player);
+    expect(source.connect).toHaveBeenCalledWith(gain);
+    expect(gain.connect).toHaveBeenCalledWith(compressor);
+    expect(compressor.connect).toHaveBeenCalledWith(context.destination);
+    expect(compressor.threshold.value).toBe(-3);
+
+    queue.setVolume(300);
+    expect(gain.gain.value).toBe(2);
+    queue.setVolume(100);
+    expect(gain.gain.value).toBe(1);
+    expect(compressor.threshold.value).toBe(0);
+    expect(context.createMediaElementSource).toHaveBeenCalledOnce();
+    queue.clear();
+    expect(context.close).not.toHaveBeenCalled();
+    queue.dispose();
+    expect(context.close).toHaveBeenCalledOnce();
   });
 });

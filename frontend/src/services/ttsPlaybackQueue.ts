@@ -24,6 +24,9 @@ export class TtsPlaybackQueue {
   private run = new AbortController();
   private processing: Promise<void> | null = null;
   private player: HTMLAudioElement | null = null;
+  private volume = 1;
+  private volumeContext: AudioContext | null = null;
+  private volumeNodes: { gain: GainNode; compressor: DynamicsCompressorNode } | null = null;
   private playbackActive = false;
   private unlocked = false;
 
@@ -32,12 +35,26 @@ export class TtsPlaybackQueue {
   }
 
   unlock() {
-    if (this.options.playAudio || this.unlocked || this.playbackActive || !navigator.userActivation?.isActive) {
+    if (this.options.playAudio || !navigator.userActivation?.isActive) {
       return;
     }
     const player = this.player ??= new Audio();
+    this.prepareVolume(player);
+    if (this.unlocked || this.playbackActive) return;
     player.src = SILENT_AUDIO;
-    void player.play().then(() => { this.unlocked = true; }, () => undefined);
+    void player.play().then(() => {
+      if (this.player === player) this.unlocked = true;
+    }, () => undefined);
+  }
+
+  setVolume(percent: number) {
+    if (!Number.isFinite(percent)) return;
+    const wasAudible = this.volume > 0;
+    this.volume = Math.min(200, Math.max(0, percent)) / 100;
+    if (this.player) this.prepareVolume(this.player);
+    if (this.playbackActive && wasAudible !== (this.volume > 0)) {
+      this.options.onPlaybackActiveChange?.(this.volume > 0);
+    }
   }
 
   enqueue(eventId: string, text: string, sessionId?: string) {
@@ -62,6 +79,13 @@ export class TtsPlaybackQueue {
     this.queuedEventIds.clear();
     this.processing = null;
     this.setPlaybackActive(false);
+  }
+
+  dispose() {
+    this.clear();
+    this.releaseVolumeContext();
+    this.player = null;
+    this.unlocked = false;
   }
 
   async drainForTest() {
@@ -127,7 +151,7 @@ export class TtsPlaybackQueue {
   private setPlaybackActive(active: boolean) {
     if (this.playbackActive !== active) {
       this.playbackActive = active;
-      this.options.onPlaybackActiveChange?.(active);
+      if (this.volume > 0) this.options.onPlaybackActiveChange?.(active);
     }
   }
 
@@ -141,8 +165,63 @@ export class TtsPlaybackQueue {
     }
   }
 
+  private prepareVolume(player: HTMLAudioElement) {
+    this.applyVolume(player);
+    const Context = window.AudioContext ?? window.webkitAudioContext;
+    if (!Context || (!this.volumeContext && this.volume <= 1)) return;
+
+    try {
+      const context = this.volumeContext ??= new Context();
+      if (context.state === "running") {
+        this.connectVolume(player, context);
+      } else if (navigator.userActivation?.isActive || this.volumeNodes) {
+        void context.resume().then(() => this.connectVolume(player, context), () => undefined);
+      }
+    } catch {
+      this.releaseVolumeContext();
+    }
+  }
+
+  private connectVolume(player: HTMLAudioElement, context: AudioContext) {
+    // Connecting early would mute native playback while autoplay keeps the context suspended.
+    if (this.volumeNodes || this.player !== player || this.volumeContext !== context || context.state !== "running") return;
+    try {
+      const gain = context.createGain();
+      const compressor = context.createDynamicsCompressor();
+      compressor.knee.value = 0;
+      compressor.ratio.value = 20;
+      compressor.attack.value = 0;
+      compressor.release.value = 0.08;
+      gain.connect(compressor);
+      compressor.connect(context.destination);
+      context.createMediaElementSource(player).connect(gain);
+      this.volumeNodes = { gain, compressor };
+      this.applyVolume(player);
+    } catch {
+      this.releaseVolumeContext();
+    }
+  }
+
+  private applyVolume(player: HTMLAudioElement) {
+    if (this.volumeNodes) {
+      this.volumeNodes.gain.gain.value = this.volume;
+      this.volumeNodes.compressor.threshold.value = this.volume > 1 ? -3 : 0;
+      player.volume = 1;
+    } else {
+      player.volume = Math.min(this.volume, 1);
+    }
+  }
+
+  private releaseVolumeContext() {
+    const context = this.volumeContext;
+    this.volumeContext = null;
+    this.volumeNodes = null;
+    if (context && context.state !== "closed") void context.close().catch(() => undefined);
+  }
+
   private async playBlobAudio(audio: Blob, signal: AbortSignal) {
     const player = this.player ??= new Audio();
+    this.prepareVolume(player);
     const url = URL.createObjectURL(audio);
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {

@@ -30,10 +30,27 @@ import type { InputSource, SubtitleEvent } from "./types/events";
 type ActiveView = "subtitles" | "minutes";
 type MeetingMinutesStatus = "idle" | "generating" | "ready";
 const EMPTY_SUBTITLES: SubtitleEvent[] = [];
+const AUDIO_BALANCE_KEY = "flowtrans.audioBalance";
+
+function loadAudioBalance() {
+  const defaults = { speech: 100, system: 100 };
+  try {
+    const saved = JSON.parse(localStorage.getItem(AUDIO_BALANCE_KEY) ?? "null");
+    if (!saved) return defaults;
+    return {
+      speech: Number.isInteger(saved.speech) && saved.speech >= 0 && saved.speech <= 200 ? saved.speech : 100,
+      system: Number.isInteger(saved.system) && saved.system >= 0 && saved.system <= 100 ? saved.system : 100,
+    };
+  } catch {
+    return defaults;
+  }
+}
 
 export function App() {
   const [inputSource, setInputSource] = useState<InputSource>("microphone");
   const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [audioBalance, setAudioBalance] = useState<{ speech: number; system: number }>(loadAudioBalance);
+  const [audioBalanceError, setAudioBalanceError] = useState<string | null>(null);
   const [floatingEnabled, setFloatingEnabled] = useState(false);
   const [runningRequested, setRunningRequested] = useState(false);
   const [activeView, setActiveView] = useState<ActiveView>("subtitles");
@@ -52,13 +69,36 @@ export function App() {
   const activeSessionIdRef = useRef<string | null>(null);
   const stoppingRef = useRef(false);
   const ttsPlaybackActiveRef = useRef(false);
-  const session = useRealtimeSession(undefined, { ttsEnabled });
+  const session = useRealtimeSession(undefined, { ttsEnabled, ttsVolume: audioBalance.speech });
   const capture = useAudioCapture();
   const isRunning = runningRequested;
   const selectedTranslation = translationHistory.find((record) => record.id === selectedTranslationId);
   const displayedSubtitles = isRunning ? session.subtitles : selectedTranslation?.subtitles ?? EMPTY_SUBTITLES;
   ttsPlaybackActiveRef.current = session.ttsPlaybackActive;
   const desktopControlsAvailable = window.flowtransDesktop !== undefined;
+  const setSystemPlaybackVolume = window.flowtransDesktop?.setSystemPlaybackVolume;
+  const systemVolume = isRunning && ttsEnabled && audioBalance.speech > 0 ? audioBalance.system : 100;
+  const duckSystemPlayback = systemVolume < 100 && session.ttsPlaybackActive;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(AUDIO_BALANCE_KEY, JSON.stringify(audioBalance));
+    } catch {
+      // The controls still work in the current window if storage is unavailable.
+    }
+  }, [audioBalance]);
+
+  useEffect(() => {
+    if (!setSystemPlaybackVolume) return;
+    let current = true;
+    void setSystemPlaybackVolume(systemVolume, duckSystemPlayback)
+      .then(() => {
+        if (current) setAudioBalanceError(null);
+      }, () => {
+        if (current) setAudioBalanceError("系统音量调节失败，可在 Windows 音量混合器中调整");
+      });
+    return () => { current = false; };
+  }, [duckSystemPlayback, setSystemPlaybackVolume, systemVolume]);
 
   const setFloatingWindowEnabled = async (enabled: boolean) => {
     setFloatingEnabled(enabled);
@@ -288,10 +328,15 @@ export function App() {
             inputSource={inputSource}
             isConnected={isRunning}
             ttsEnabled={ttsEnabled}
+            ttsVolume={audioBalance.speech}
+            systemVolume={setSystemPlaybackVolume ? audioBalance.system : undefined}
+            audioBalanceError={audioBalanceError}
             floatingEnabled={floatingEnabled}
             desktopControlsAvailable={desktopControlsAvailable}
             onSourceChange={setInputSource}
             onTtsChange={changeTtsEnabled}
+            onTtsVolumeChange={(speech) => setAudioBalance((balance) => ({ ...balance, speech }))}
+            onSystemVolumeChange={(system) => setAudioBalance((balance) => ({ ...balance, system }))}
             onFloatingChange={setFloatingWindowEnabled}
             onTranslationOpen={() => setActiveView("subtitles")}
             onMeetingMinutesOpen={() => setActiveView("minutes")}

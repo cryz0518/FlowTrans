@@ -8,6 +8,7 @@ type ConnectionStatus = "idle" | "connecting" | "connected" | "disconnected" | "
 
 type RealtimeSessionOptions = {
   ttsEnabled?: boolean;
+  ttsVolume?: number;
 };
 
 const SPEECH_ORDER_GRACE_MS = 2500;
@@ -22,7 +23,7 @@ export function useRealtimeSession(
   url: string | undefined = undefined,
   options: RealtimeSessionOptions = {},
 ) {
-  const { ttsEnabled = false } = options;
+  const { ttsEnabled = false, ttsVolume = 100 } = options;
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("idle");
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [connectionClosed, setConnectionClosed] = useState(false);
@@ -62,10 +63,16 @@ export function useRealtimeSession(
     }
   }, [ttsEnabled]);
 
+  useEffect(() => {
+    playbackQueue.setVolume(ttsVolume);
+  }, [playbackQueue, ttsVolume]);
+
   useEffect(() => () => {
     clientRef.current?.close();
     clientRef.current = null;
-    clearSpeech();
+    clearSpeechWait();
+    pendingSpeechRef.current.clear();
+    playbackQueue.dispose();
   }, []);
 
   const queueReadySpeech = (subtitles: SubtitleEvent[], skipBlocked = false) => {
