@@ -346,6 +346,7 @@ async function appendMp3(source: MediaSource, audio: ReadableStream<Uint8Array>,
 function waitForMediaEvent(target: EventTarget, event: string, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
+      clearTimeout(timer);
       target.removeEventListener(event, ready);
       target.removeEventListener("error", failed);
       signal.removeEventListener("abort", stopped);
@@ -353,6 +354,10 @@ function waitForMediaEvent(target: EventTarget, event: string, signal: AbortSign
     const ready = () => { cleanup(); resolve(); };
     const failed = () => { cleanup(); reject(new Error("无法解码音频")); };
     const stopped = () => { cleanup(); reject(signal.reason); };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("语音音频流等待超时"));
+    }, PLAYBACK_START_TIMEOUT_MS);
     target.addEventListener(event, ready, { once: true });
     target.addEventListener("error", failed, { once: true });
     signal.addEventListener("abort", stopped, { once: true });

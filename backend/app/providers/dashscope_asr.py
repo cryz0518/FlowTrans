@@ -41,6 +41,7 @@ class AsrTranscript:
     text: str
     is_final: bool
     item_id: str | None = None
+    confirmed_text: str | None = None
 
 
 class _WebsocketsJsonAdapter:
@@ -269,6 +270,7 @@ class DashScopeAsrSession:
 
     def _parse_event(self, event: dict) -> AsrTranscript | None:
         event_type = event.get("type")
+        confirmed_text = None
         is_final = event_type in (
             "conversation.item.input_audio_transcription.completed",
             "response.audio_transcript.done",
@@ -276,7 +278,9 @@ class DashScopeAsrSession:
         if is_final:
             text = str(event.get("transcript") or "").strip()
         elif event_type == "conversation.item.input_audio_transcription.text":
-            text = f"{event.get('text') or ''}{event.get('stash') or ''}".strip()
+            prefix = event.get("text")
+            confirmed_text = prefix.strip() if isinstance(prefix, str) else None
+            text = f"{prefix or ''}{event.get('stash') or ''}".strip()
         elif event_type == "response.audio_transcript.delta":
             text = str(event.get("delta") or "").strip()
         else:
@@ -285,7 +289,9 @@ class DashScopeAsrSession:
             return None
 
         item_id = event.get("item_id")
-        transcript = AsrTranscript(text, is_final, item_id if isinstance(item_id, str) else None)
+        transcript = AsrTranscript(
+            text, is_final, item_id if isinstance(item_id, str) else None, confirmed_text=confirmed_text
+        )
         if is_final:
             if self._last_partial is not None and self._last_partial.item_id == transcript.item_id:
                 self._last_partial = None

@@ -105,6 +105,11 @@ export function useRealtimeSession(
             : item,
         );
       } else {
+        if (event.event_type === "partial" && !event.source_text) {
+          // The provider omitted this draft suffix from its final transcript.
+          next = next.filter((item) => item.event_type !== "partial" || item.utterance_id !== event.utterance_id);
+          continue;
+        }
         if (event.event_type === "final" && next.some((item) => item.event_type === "final" && item.event_id === event.event_id)) {
           next = next.map((item) => item.event_id === event.event_id ? event : item);
           continue;

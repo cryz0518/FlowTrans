@@ -159,6 +159,44 @@ describe("useRealtimeSession", () => {
     vi.unstubAllGlobals();
   });
 
+  it("speaks consecutive confirmed segments once and removes a withdrawn draft", () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const { result } = renderHook(() => useRealtimeSession("ws://test", { ttsEnabled: true }));
+    act(() => result.current.connect());
+    const socket = MockWebSocket.instances[0];
+    const queue = vi.mocked(TtsPlaybackQueue).mock.results[0].value;
+    const first: SubtitleEvent = {
+      session_id: "session", event_id: "first", event_type: "final", utterance_id: "asr:first",
+      source_text: "Let's begin.", translated_text: "开始吧。", replaces_event_id: null, reason: null,
+    };
+    const next = { ...first, event_id: "part-1", utterance_id: "asr:next", source_text: "We are ready,", translated_text: "我们准备好了，" };
+    const after = {
+      ...first, event_id: "part-2", utterance_id: "asr:next:segment:1",
+      source_text: "and can start.", translated_text: "可以开始了。",
+    };
+    const draft: SubtitleEvent = {
+      ...first, event_id: "draft", event_type: "partial", utterance_id: "asr:next:segment:2",
+      source_text: "um", translated_text: "",
+    };
+    const receive = (...events: SubtitleEvent[]) => act(() => {
+      socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "subtitle_events", events }) }));
+    });
+
+    receive(first);
+    receive(next);
+    receive(after, draft);
+    expect(result.current.subtitles.slice(-1)[0]?.source_text).toBe("um");
+    receive({ ...draft, event_id: "clear", source_text: "" });
+
+    expect(queue.enqueue.mock.calls).toEqual([
+      ["first", "开始吧。", "session"],
+      ["part-1", "我们准备好了，", "session"],
+      ["part-2", "可以开始了。", "session"],
+    ]);
+    expect(result.current.subtitles.map(({ event_id }) => event_id)).toEqual(["first", "part-1", "part-2"]);
+    vi.unstubAllGlobals();
+  });
+
   it("speaks a full cached final once while keeping a translated prefix out of speech", () => {
     vi.stubGlobal("WebSocket", MockWebSocket);
     const { result } = renderHook(() => useRealtimeSession("ws://test", { ttsEnabled: true }));

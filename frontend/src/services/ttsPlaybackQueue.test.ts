@@ -156,6 +156,51 @@ describe("TtsPlaybackQueue", () => {
     expect(player.play).toHaveBeenCalledTimes(2);
   });
 
+  it("releases active streaming playback when a later MP3 append stalls", async () => {
+    vi.useFakeTimers();
+    const { player, revokeObjectURL } = mockMediaPlayer();
+    const cancel = vi.fn();
+    const audio = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.enqueue(new Uint8Array([2]));
+      },
+      cancel,
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(audio, { headers: { "Content-Type": "audio/mpeg" } })));
+
+    const buffer = new EventTarget();
+    const removeListener = vi.spyOn(buffer, "removeEventListener");
+    const appendBuffer = vi.fn().mockImplementationOnce(() => {
+      queueMicrotask(() => buffer.dispatchEvent(new Event("updateend")));
+    });
+    vi.stubGlobal("MediaSource", class {
+      static isTypeSupported = () => true;
+      readyState = "open";
+      addSourceBuffer() { return Object.assign(buffer, { appendBuffer }); }
+    });
+    const onPlaybackActiveChange = vi.fn();
+    const onError = vi.fn();
+    const queue = new TtsPlaybackQueue({ onPlaybackActiveChange, onError });
+    queue.enqueue("event-1", "正在播报的字幕");
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(appendBuffer).toHaveBeenCalledTimes(2);
+    expect(onPlaybackActiveChange.mock.calls).toEqual([[true]]);
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    await queue.drainForTest();
+
+    expect(onPlaybackActiveChange.mock.calls).toEqual([[true], [false]]);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("语音音频流等待超时"));
+    expect(removeListener).toHaveBeenCalledWith("updateend", expect.any(Function));
+    expect(removeListener).toHaveBeenCalledWith("error", expect.any(Function));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(player.pause).toHaveBeenCalledOnce();
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:tts");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("reports playback activity while audio is playing", async () => {
     const playbackControl: { release: (() => void) | null } = { release: null };
     let finishSynthesis!: (audio: TtsAudioResult) => void;

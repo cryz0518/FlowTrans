@@ -133,8 +133,33 @@ async def test_asr_session_appends_audio_chunk_and_parses_partial() -> None:
     assert append["type"] == "input_audio_buffer.append"
     assert append["audio"] == base64.b64encode(b"abc").decode("ascii")
     assert append["event_id"] != websocket.sent[0]["event_id"]
-    assert transcript == AsrTranscript(text="Welcome to", is_final=False, item_id="first")
-    assert await session.receive_transcript() == AsrTranscript(text="Welcome to", is_final=False, item_id="second")
+    assert transcript == AsrTranscript("Welcome to", False, "first", confirmed_text="Welcome")
+    assert await session.receive_transcript() == AsrTranscript("Welcome to", False, "second", confirmed_text="Welcome")
+
+
+@pytest.mark.asyncio
+async def test_asr_delivers_a_new_confirmed_prefix_when_preview_is_unchanged() -> None:
+    draft = {
+        "type": "conversation.item.input_audio_transcription.text",
+        "item_id": "current",
+        "text": "",
+        "stash": "Welcome, everyone",
+    }
+    promoted = {**draft, "text": "Welcome,", "stash": " everyone"}
+    final = {
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "current",
+        "transcript": "Welcome, everyone.",
+    }
+    legacy = {"type": "response.audio_transcript.delta", "delta": "Legacy preview"}
+    websocket = FakeAsrWebSocket(messages=[draft, draft, promoted, promoted, final, legacy])
+    session = DashScopeAsrSession(api_key="test-key", model="qwen3-asr-flash-realtime", connect=FakeConnector(websocket))
+    await session.connect()
+
+    assert await session.receive_transcript() == AsrTranscript("Welcome, everyone", False, "current", confirmed_text="")
+    assert await session.receive_transcript() == AsrTranscript("Welcome, everyone", False, "current", confirmed_text="Welcome,")
+    assert await session.receive_transcript() == AsrTranscript("Welcome, everyone.", True, "current")
+    assert await session.receive_transcript() == AsrTranscript("Legacy preview", False)
 
 
 @pytest.mark.asyncio
@@ -246,7 +271,7 @@ async def test_asr_session_receives_transcript_separately() -> None:
 
     transcript = await session.receive_transcript()
 
-    assert transcript == AsrTranscript(text="Welcome", is_final=False)
+    assert transcript == AsrTranscript("Welcome", False, confirmed_text="Welcome")
 
 
 @pytest.mark.asyncio

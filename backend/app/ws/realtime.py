@@ -20,6 +20,7 @@ from app.providers.factory import create_provider
 from app.services.audio_ingest import AudioIngestService
 from app.services.session_store import SessionStore
 from app.services.subtitle_pipeline import SubtitlePipeline
+from app.services.subtitle_segmentation import SubtitleSegmenter
 
 router = APIRouter()
 FINISH_TIMEOUT_SECONDS = 5
@@ -88,6 +89,7 @@ async def _stream_recognized_subtitles(
     partial_ready = asyncio.Event()
     latest_partial: tuple[dict, AsrTranscript] | None = None
     translated_partial: tuple[str | None, DashScopeProviderResult | None] = (None, None)
+    segmenter = SubtitleSegmenter()
 
     async def translate(
         event: dict, transcript: AsrTranscript, previous_source: str = ""
@@ -183,28 +185,29 @@ async def _stream_recognized_subtitles(
                         continue
 
                     recognized_at = perf_counter()
-                    utterance_id = f"asr:{transcript.item_id}" if transcript.item_id else f"local:{utterance}"
-                    cached_utterance, cached = translated_partial
-                    if utterance_id != cached_utterance or (cached and not matches_translation_prefix(transcript.text, cached.source_text)):
-                        cached = None
-                    event = _subtitle_event(
-                        session_id, sequence, transcript.text, cached.translated_text if cached else "",
-                        is_final=transcript.is_final,
-                    )
-                    event.update(translation_pending=True, utterance_id=utterance_id)
-                    if cached:
-                        event["translation_source_text"] = cached.source_text
-                    if transcript.is_final and latest_partial is not None and latest_partial[0]["utterance_id"] == utterance_id:
-                        latest_partial = None
-                    await _send_subtitles(websocket, [event], first=sequence == 0)
-                    sequence += 1
-                    if transcript.is_final:
-                        utterance += 1
-                        # Pause ASR reads if both workers and the bounded final queue are full.
-                        await finals.put((event, transcript, recognized_at))
-                    else:
-                        latest_partial = (event, transcript)
-                        partial_ready.set()
+                    for segment in segmenter.push(transcript):
+                        utterance_id = f"asr:{segment.item_id}" if segment.item_id else f"local:{utterance}"
+                        cached_utterance, cached = translated_partial
+                        if utterance_id != cached_utterance or (cached and not matches_translation_prefix(segment.text, cached.source_text)):
+                            cached = None
+                        event = _subtitle_event(
+                            session_id, sequence, segment.text, cached.translated_text if cached else "",
+                            is_final=segment.is_final,
+                        )
+                        event.update(translation_pending=bool(segment.text), utterance_id=utterance_id)
+                        if cached:
+                            event["translation_source_text"] = cached.source_text
+                        if (segment.is_final or not segment.text) and latest_partial is not None and latest_partial[0]["utterance_id"] == utterance_id:
+                            latest_partial = None
+                        await _send_subtitles(websocket, [event], first=sequence == 0)
+                        sequence += 1
+                        if segment.is_final:
+                            utterance += 1
+                            # Pause ASR reads if both workers and the bounded final queue are full.
+                            await finals.put((event, segment, recognized_at))
+                        elif segment.text:
+                            latest_partial = (event, segment)
+                            partial_ready.set()
                 partial_worker.cancel()
                 await finals.join()
             finally:
