@@ -491,4 +491,24 @@ describe("useRealtimeSession", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("accepts a finish acknowledgement even if its optional usage is malformed", async () => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      const { result } = renderHook(() => useRealtimeSession("ws://test"));
+      act(() => result.current.connect());
+      await act(async () => {
+        const finished = result.current.finish();
+        MockWebSocket.instances[0].onmessage?.(new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "session_finished",
+            usage: { total_tokens: 0, tokens_complete: 1, estimated_cost_cny: 0, cost_complete: true },
+          }),
+        }));
+        expect(await finished).toEqual({ completed: true, subtitles: [] });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { RealtimeClient } from "../services/realtimeClient";
 import { TtsPlaybackQueue } from "../services/ttsPlaybackQueue";
-import type { AudioChunkOut, SubtitleEvent } from "../types/events";
+import type { AudioChunkOut, SessionUsage, SubtitleEvent } from "../types/events";
 
 type ConnectionStatus = "idle" | "connecting" | "connected" | "disconnected" | "error";
 
@@ -176,18 +176,18 @@ export function useRealtimeSession(
     setConnectionStatus((current) => current === "error" ? current : "idle");
   };
 
-  const finish = async () => {
+  const finish = async (): Promise<{ completed: boolean; subtitles: SubtitleEvent[]; usage?: SessionUsage }> => {
     const client = clientRef.current;
     finishingRef.current = true;
     clearSpeech();
-    const completed = (await client?.finish()) ?? false;
+    const outcome = (await client?.finish()) ?? { completed: false };
     if (client !== clientRef.current) return { completed: false, subtitles: [] };
     disconnect();
-    if (client && !completed) {
+    if (client && !outcome.completed) {
       setConnectionError((current) => current ?? "未收到会话结束确认，末尾字幕可能不完整");
       setConnectionStatus("error");
     }
-    return { completed, subtitles: subtitlesRef.current };
+    return { ...outcome, subtitles: subtitlesRef.current };
   };
 
   const sendChunk = (chunk: AudioChunkOut) => {

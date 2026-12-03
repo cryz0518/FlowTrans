@@ -1,4 +1,4 @@
-import type { AudioChunkOut, RealtimeMessage } from "../types/events";
+import { parseSessionUsage, type AudioChunkOut, type RealtimeMessage, type SessionUsage } from "../types/events";
 
 type Handlers = {
   onOpen: () => void;
@@ -8,11 +8,12 @@ type Handlers = {
 };
 
 const FINISH_TIMEOUT_MS = 7000;
+type FinishResult = { completed: boolean; usage?: SessionUsage };
 
 export class RealtimeClient {
   private socket: WebSocket | null = null;
-  private finishPromise: Promise<boolean> | null = null;
-  private completeFinish: ((completed: boolean) => void) | null = null;
+  private finishPromise: Promise<FinishResult> | null = null;
+  private completeFinish: ((result: FinishResult) => void) | null = null;
 
   constructor(
     private readonly url: string,
@@ -32,7 +33,7 @@ export class RealtimeClient {
     socket.onclose = () => {
       if (this.socket !== socket) return;
       this.socket = null;
-      this.completeFinish?.(false);
+      this.completeFinish?.({ completed: false });
       this.handlers.onClose();
     };
     socket.onmessage = (event) => {
@@ -45,7 +46,8 @@ export class RealtimeClient {
         return;
       }
       if (message?.type === "session_finished") {
-        this.completeFinish?.(true);
+        const usage = parseSessionUsage(message.usage);
+        this.completeFinish?.(usage ? { completed: true, usage } : { completed: true });
       } else if (message) {
         this.handlers.onMessage(message);
       }
@@ -58,25 +60,25 @@ export class RealtimeClient {
     }
   }
 
-  finish(): Promise<boolean> {
+  finish(): Promise<FinishResult> {
     if (this.finishPromise) return this.finishPromise;
     const socket = this.socket;
-    if (socket?.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+    if (socket?.readyState !== WebSocket.OPEN) return Promise.resolve({ completed: false });
 
-    const pending = new Promise<boolean>((resolve) => {
-      const timeout = setTimeout(() => this.completeFinish?.(false), FINISH_TIMEOUT_MS);
-      this.completeFinish = (completed) => {
+    const pending = new Promise<FinishResult>((resolve) => {
+      const timeout = setTimeout(() => this.completeFinish?.({ completed: false }), FINISH_TIMEOUT_MS);
+      this.completeFinish = (result) => {
         clearTimeout(timeout);
         this.completeFinish = null;
         this.finishPromise = null;
-        resolve(completed);
+        resolve(result);
       };
     });
     this.finishPromise = pending;
     try {
       socket.send(JSON.stringify({ type: "finish" }));
     } catch {
-      this.completeFinish?.(false);
+      this.completeFinish?.({ completed: false });
     }
     return pending;
   }
@@ -84,7 +86,7 @@ export class RealtimeClient {
   close() {
     const socket = this.socket;
     this.socket = null;
-    this.completeFinish?.(false);
+    this.completeFinish?.({ completed: false });
     socket?.close();
   }
 }

@@ -1,7 +1,7 @@
 import asyncio
 import re
 from collections.abc import AsyncGenerator
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from threading import Event, Lock
@@ -10,7 +10,9 @@ from typing import Any
 
 import httpx
 
-from app.core.telemetry import elapsed_ms, record_event
+from app.core.dashscope_pricing import count_tts_billable_characters
+from app.core.session_usage import begin_provider_call
+from app.core.telemetry import elapsed_ms
 from app.providers.dashscope_asr import AsrTranscript, DashScopeAsrSession
 
 PARTIAL_TRANSLATION_MIN_TEXT_GROWTH = 12
@@ -362,6 +364,7 @@ class DashScopeProvider:
             raise ProviderRuntimeError("TTS text must not be empty")
 
         started = perf_counter()
+        finish_usage = begin_provider_call(self._session_id, "tts", self._tts_model, self._tts_usage_endpoint())
         error_type = None
         try:
             return self._synthesize_speech(text)
@@ -369,17 +372,23 @@ class DashScopeProvider:
             error_type = type(exc).__name__
             raise
         finally:
-            record_event(
-                "provider_call",
-                session_id=self._session_id,
-                operation="tts",
-                model=self._tts_model,
+            finish_usage(
                 duration_ms=elapsed_ms(started),
                 outcome="ok" if error_type is None else "error",
                 error_type=error_type,
-                usage={"input_characters": len(text)},
+                usage={"input_characters": len(text), "billable_characters": count_tts_billable_characters(text)},
                 usage_source="estimate",
             )
+
+    def _tts_usage_endpoint(self) -> str:
+        if self._tts_synthesizer is not None:
+            try:
+                from dashscope import base_websocket_api_url
+            except ImportError:
+                pass
+            else:
+                return base_websocket_api_url
+        return self._tts_endpoint
 
     def stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
         if self._tts_format != "mp3" or self._tts_sample_rate != 24000:
@@ -388,20 +397,21 @@ class DashScopeProvider:
 
     async def _stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
         started = perf_counter()
+        finish_usage = begin_provider_call(self._session_id, "tts", self._tts_model, self._tts_usage_endpoint())
         first_audio_ms = None
         outcome = "cancelled"
         error_type = None
-        stream = self._tts_synthesizer.stream(
-            api_key=self._api_key,
-            model=self._tts_model,
-            voice=self._tts_voice,
-            text=text,
-        )
         try:
-            async for chunk in stream:
-                if first_audio_ms is None:
-                    first_audio_ms = elapsed_ms(started)
-                yield chunk
+            async with aclosing(self._tts_synthesizer.stream(
+                api_key=self._api_key,
+                model=self._tts_model,
+                voice=self._tts_voice,
+                text=text,
+            )) as stream:
+                async for chunk in stream:
+                    if first_audio_ms is None:
+                        first_audio_ms = elapsed_ms(started)
+                    yield chunk
             if first_audio_ms is None:
                 raise ProviderRuntimeError("DashScope TTS stream returned no audio")
             outcome = "ok"
@@ -410,18 +420,13 @@ class DashScopeProvider:
             error_type = type(exc).__name__
             raise
         finally:
-            await stream.aclose()
-            record_event(
-                "provider_call",
-                session_id=self._session_id,
-                operation="tts",
-                model=self._tts_model,
+            finish_usage(
                 duration_ms=elapsed_ms(started),
                 first_audio_ms=first_audio_ms,
                 streaming=True,
                 outcome=outcome,
                 error_type=error_type,
-                usage={"input_characters": len(text)},
+                usage={"input_characters": len(text), "billable_characters": count_tts_billable_characters(text)},
                 usage_source="estimate",
             )
 
@@ -611,6 +616,7 @@ class DashScopeProvider:
         if model is None:
             model = self._text_model
         started = perf_counter()
+        finish_usage = begin_provider_call(self._session_id, operation, model, self._text_endpoint)
         error_type = None
         status_code = None
         provider_request_id = None
@@ -656,6 +662,10 @@ class DashScopeProvider:
                         )
                         if type(response_usage.get(key)) is int and response_usage[key] >= 0
                     }
+                    input_details = response_usage.get("prompt_tokens_details")
+                    if isinstance(input_details, dict) and "cached_tokens" in input_details:
+                        cached_tokens = input_details["cached_tokens"]
+                        usage["cached_input_tokens"] = cached_tokens if type(cached_tokens) is int and cached_tokens >= 0 else None
 
             if status_code < 200 or status_code >= 300:
                 raise ProviderRuntimeError("DashScope text model request failed")
@@ -675,11 +685,7 @@ class DashScopeProvider:
             error_type = type(exc).__name__
             raise
         finally:
-            record_event(
-                "provider_call",
-                session_id=self._session_id,
-                operation=operation,
-                model=model,
+            finish_usage(
                 duration_ms=elapsed_ms(started),
                 outcome="ok" if error_type is None else "error",
                 error_type=error_type,

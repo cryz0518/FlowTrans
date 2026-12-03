@@ -1,8 +1,9 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
 import { generateMeetingMinutes } from "./services/meetingMinutesClient";
+import { loadTranslationHistory } from "./services/translationHistory";
 import type { FlowTransDesktopApi } from "./types/desktop";
 import type { RealtimeMessage, SubtitleEvent } from "./types/events";
 
@@ -65,6 +66,7 @@ function installRealtimeMocks() {
     readyState = MockSocket.OPEN;
     send = vi.fn<[string], void>();
     close = vi.fn();
+    onclose: (() => void) | null = null;
     onmessage: ((event: MessageEvent) => void) | null = null;
 
     constructor() {
@@ -231,8 +233,58 @@ describe("App", () => {
     });
     confirm.mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "删除 我的会议" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除 翻译记录" }));
     expect(screen.getByText("暂无翻译记录")).toBeInTheDocument();
     expect(localStorage.getItem("flowtrans.translationHistory.v1")).toBe("[]");
+  });
+
+  it("saves and reopens usage for an empty session without counting the Stop acknowledgement wait", async () => {
+    installAudioMocks();
+    const sockets = installRealtimeMocks();
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    let now = 1_000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const firstApp = render(<App />);
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始" })));
+    now = 4_500;
+    fireEvent.click(screen.getByRole("button", { name: "停止" }));
+    expect(loadTranslationHistory()).toEqual([]);
+
+    now = 9_000;
+    const usage = { total_tokens: 1234, tokens_complete: false, estimated_cost_cny: 0, cost_complete: true };
+    await act(async () => sockets[0].receive({ type: "session_finished", usage }));
+    expect(loadTranslationHistory()).toEqual([
+      expect.objectContaining({ title: "翻译记录", durationMs: 3500, usage, subtitles: [] }),
+    ]);
+
+    firstApp.unmount();
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^翻译记录\s/ }));
+    const stats = within(screen.getByLabelText("翻译记录用量"));
+    expect(stats.getByText("00:03")).toBeInTheDocument();
+    expect(stats.getByText("1,234（部分）")).toBeInTheDocument();
+    expect(stats.getByText("¥0.00")).toBeInTheDocument();
+  });
+
+  it("archives duration once on connection loss with usage unavailable", async () => {
+    installAudioMocks();
+    const sockets = installRealtimeMocks();
+    let now = 2_000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    render(<App />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始" })));
+    now = 8_000;
+    act(() => sockets[0].onclose?.());
+    act(() => sockets[0].onclose?.());
+
+    const saved = loadTranslationHistory();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ durationMs: 6000, subtitles: [] });
+    expect(saved[0].usage).toBeUndefined();
+    const stats = within(screen.getByLabelText("翻译记录用量"));
+    expect(stats.getByText("00:06")).toBeInTheDocument();
+    expect(stats.getAllByText("—")).toHaveLength(2);
   });
 
   it("syncs realtime control state and handles floating window start and stop commands", async () => {

@@ -476,7 +476,7 @@ async def test_dashscope_provider_uses_stable_model_for_final_transcript() -> No
 
 def test_dashscope_provider_synthesizes_speech_with_cosyvoice(monkeypatch) -> None:
     events: list[dict] = []
-    monkeypatch.setattr("app.providers.dashscope_provider.record_event", lambda name, **fields: events.append(fields))
+    monkeypatch.setattr("app.core.session_usage.record_event", lambda name, **fields: events.append(fields))
     tts_synthesizer = FakeTtsSynthesizer(b"audio-bytes")
     provider = DashScopeProvider(
         api_key="test-key",
@@ -505,7 +505,7 @@ def test_dashscope_provider_synthesizes_speech_with_cosyvoice(monkeypatch) -> No
         }
     ]
     assert events[0]["operation"] == "tts"
-    assert events[0]["usage"] == {"input_characters": len("欢迎使用 FlowTrans。")}
+    assert events[0]["usage"] == {"input_characters": len("欢迎使用 FlowTrans。"), "billable_characters": 19}
     assert events[0]["usage_source"] == "estimate"
 
 
@@ -573,7 +573,7 @@ def test_dashscope_provider_rejects_empty_tts_text() -> None:
 
 def test_dashscope_provider_generates_meeting_minutes_with_qwen(monkeypatch) -> None:
     events: list[dict] = []
-    monkeypatch.setattr("app.providers.dashscope_provider.record_event", lambda name, **fields: events.append(fields))
+    monkeypatch.setattr("app.core.session_usage.record_event", lambda name, **fields: events.append(fields))
     http_client = FakeHttpClient(
         FakeResponse(
             200,
@@ -640,7 +640,7 @@ async def test_dashscope_provider_closes_asr_session() -> None:
 
 def test_dashscope_provider_wraps_http_failures(monkeypatch) -> None:
     events: list[dict] = []
-    monkeypatch.setattr("app.providers.dashscope_provider.record_event", lambda name, **fields: events.append(fields))
+    monkeypatch.setattr("app.core.session_usage.record_event", lambda name, **fields: events.append(fields))
     http_client = FakeHttpClient(FakeResponse(500, {"message": "server error"}))
     provider = DashScopeProvider(api_key="test-key", http_client=http_client)
 

@@ -10,6 +10,7 @@ from uuid import uuid4
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+from app.core.session_usage import begin_provider_call
 from app.core.telemetry import elapsed_ms, record_event
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class DashScopeAsrSession:
         self.session_id: str | None = None
         self.finished = False
         self._started: float | None = None
+        self._finish_usage: Callable[..., None] | None = None
         self._submitted_bytes = 0
         self._provider_session_id: str | None = None
 
@@ -93,6 +95,7 @@ class DashScopeAsrSession:
         if self._websocket is not None:
             return
         self._started = perf_counter()
+        self._finish_usage = begin_provider_call(self.session_id, "asr", self._model, self._endpoint)
         self.finished = False
         try:
             self._websocket = await self._connect(
@@ -199,6 +202,7 @@ class DashScopeAsrSession:
             event_type = event.get("type")
             if event_type == "session.finished":
                 self.finished = True
+                self._report_usage()
                 return None
             if event_type in {"session.created", "session.updated"}:
                 self._remember_provider_session(event)
@@ -233,22 +237,7 @@ class DashScopeAsrSession:
         websocket = self._websocket
         self._websocket = None
         self._ready = False
-        started = self._started
-        self._started = None
-        if started is not None:
-            record_event(
-                "provider_call",
-                session_id=self.session_id,
-                operation="asr",
-                model=self._model,
-                duration_ms=elapsed_ms(started),
-                outcome="ok" if self.finished and error_type is None else "error",
-                error_type=error_type or (None if self.finished else "ASRSessionIncomplete"),
-                close_code=close_code,
-                provider_session_id=self._provider_session_id,
-                usage={"submitted_audio_ms": self._submitted_bytes / PCM_BYTES_PER_MILLISECOND},
-                usage_source="estimate",
-            )
+        self._report_usage(error_type=error_type, close_code=close_code)
         self._submitted_bytes = 0
         self._provider_session_id = None
         self._last_partial = None
@@ -257,6 +246,22 @@ class DashScopeAsrSession:
                 await websocket.close()
             except Exception:
                 return
+
+    def _report_usage(self, *, error_type: str | None = None, close_code: int | None = None) -> None:
+        started = self._started
+        finish_usage = self._finish_usage
+        self._started = None
+        self._finish_usage = None
+        if started is not None and finish_usage is not None:
+            finish_usage(
+                duration_ms=elapsed_ms(started),
+                outcome="ok" if self.finished and error_type is None else "error",
+                error_type=error_type or (None if self.finished else "ASRSessionIncomplete"),
+                close_code=close_code,
+                provider_session_id=self._provider_session_id,
+                usage={"submitted_audio_ms": self._submitted_bytes / PCM_BYTES_PER_MILLISECOND},
+                usage_source="estimate",
+            )
 
     async def _send_audio_append(self, audio: bytes) -> None:
         assert self._websocket is not None

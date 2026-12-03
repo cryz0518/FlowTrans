@@ -25,7 +25,7 @@ import {
   type TranslationHistoryRecord,
 } from "./services/translationHistory";
 import "./types/desktop";
-import type { InputSource, SubtitleEvent } from "./types/events";
+import type { InputSource, SessionUsage, SubtitleEvent } from "./types/events";
 
 type ActiveView = "subtitles" | "minutes";
 type MeetingMinutesStatus = "idle" | "generating" | "ready";
@@ -66,7 +66,7 @@ export function App() {
   const [selectedMeetingMinutesHistoryId, setSelectedMeetingMinutesHistoryId] = useState<string | null>(
     () => loadMeetingMinutesHistory()[0]?.id ?? null,
   );
-  const activeSessionIdRef = useRef<string | null>(null);
+  const activeSessionRef = useRef<{ id: string; startedAt: number } | null>(null);
   const stoppingRef = useRef(false);
   const ttsPlaybackActiveRef = useRef(false);
   const session = useRealtimeSession(undefined, { ttsEnabled, ttsVolume: audioBalance.speech });
@@ -133,32 +133,33 @@ export function App() {
     setTranslationHistory(records);
   }, []);
 
-  const saveTranslation = useCallback((id: string, subtitles: SubtitleEvent[]) => {
-    const record = createTranslationHistoryRecord({ id, subtitles });
+  const saveTranslation = useCallback((id: string, subtitles: SubtitleEvent[], durationMs: number, usage?: SessionUsage) => {
+    const record = createTranslationHistoryRecord({ id, subtitles, durationMs, usage });
     if (!record) return;
     updateTranslationHistory([record, ...translationHistory.filter((item) => item.id !== id)]);
     setSelectedTranslationId(id);
   }, [translationHistory, updateTranslationHistory]);
 
   const openTranslation = (id: string | null) => {
-    if (activeSessionIdRef.current) return;
+    if (activeSessionRef.current) return;
     setSelectedTranslationId(id);
     setActiveView("subtitles");
   };
 
   useEffect(() => {
-    if (session.connectionClosed && activeSessionIdRef.current && !stoppingRef.current) {
-      saveTranslation(activeSessionIdRef.current, session.subtitles);
-      activeSessionIdRef.current = null;
+    const active = activeSessionRef.current;
+    if (session.connectionClosed && active && !stoppingRef.current) {
+      saveTranslation(active.id, session.subtitles, Math.round(performance.now() - active.startedAt));
+      activeSessionRef.current = null;
       capture.stop();
       setRunningRequested(false);
     }
   }, [capture, saveTranslation, session.connectionClosed, session.subtitles]);
 
   const start = useCallback(async () => {
-    if (activeSessionIdRef.current) return;
+    if (activeSessionRef.current) return;
     const sessionId = crypto.randomUUID();
-    activeSessionIdRef.current = sessionId;
+    activeSessionRef.current = { id: sessionId, startedAt: performance.now() };
     let chunkIndex = 0;
     setSelectedTranslationId(null);
     setActiveView("subtitles");
@@ -166,7 +167,7 @@ export function App() {
     if (ttsEnabled) session.unlockTts();
     session.connect();
     const started = await capture.start(inputSource, (audio) => {
-      if (activeSessionIdRef.current !== sessionId ||
+      if (activeSessionRef.current?.id !== sessionId ||
           !shouldSendCapturedAudio(inputSource, ttsPlaybackActiveRef.current, audio.excludesOwnAudio)) {
         return;
       }
@@ -181,8 +182,8 @@ export function App() {
       });
       chunkIndex += 1;
     });
-    if (!started && activeSessionIdRef.current === sessionId && !stoppingRef.current) {
-      activeSessionIdRef.current = null;
+    if (!started && activeSessionRef.current?.id === sessionId && !stoppingRef.current) {
+      activeSessionRef.current = null;
       setRunningRequested(false);
       session.disconnect();
     }
@@ -264,19 +265,20 @@ export function App() {
   );
 
   const stop = useCallback(async (options: { askMeetingMinutes?: boolean } = {}) => {
-    const sessionId = activeSessionIdRef.current;
-    if (!sessionId || stoppingRef.current) return;
+    const active = activeSessionRef.current;
+    if (!active || stoppingRef.current) return;
+    const durationMs = Math.round(performance.now() - active.startedAt);
     stoppingRef.current = true;
     capture.stop({ flush: true });
-    const { completed, subtitles } = await session.finish();
-    saveTranslation(sessionId, subtitles);
-    activeSessionIdRef.current = null;
+    const { completed, subtitles, usage } = await session.finish();
+    saveTranslation(active.id, subtitles, durationMs, usage);
+    activeSessionRef.current = null;
     stoppingRef.current = false;
     setRunningRequested(false);
 
     const prompt = completed ? "是否要生成会议纪要？" : "末尾字幕可能不完整。是否用已收到的字幕生成会议纪要？";
     if (options.askMeetingMinutes !== false && window.confirm(prompt)) {
-      void generateMeetingMinutes(subtitles, sessionId);
+      void generateMeetingMinutes(subtitles, active.id);
     }
   }, [capture, generateMeetingMinutes, saveTranslation, session]);
 
@@ -358,7 +360,7 @@ export function App() {
             onHistoryDelete={deleteMeetingMinutesHistory}
           />
         ) : (
-          <SubtitlePanel subtitles={displayedSubtitles} />
+          <SubtitlePanel subtitles={displayedSubtitles} stats={isRunning ? undefined : selectedTranslation} />
         )}
       </div>
     </main>
