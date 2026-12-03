@@ -20,7 +20,7 @@ https://www.bilibili.com/video/BV1UfEt63EtE?t=17.6
 
 ## 环境配置
 
-在仓库根目录维护 `.env`。新环境可用模板初始化。后端、Vite 和 Electron 启动时会读取这份配置。前端开发工具需要 Node.js 20.12 或更新版本。
+在仓库根目录维护 `.env`。新环境可用模板初始化。后端、Vite 和 Electron 启动时会读取这份配置。前端开发工具需要 Node.js 22.12 或更新版本。
 
 ```powershell
 Copy-Item .env.example .env
@@ -65,6 +65,8 @@ http://localhost:5173
 ## 桌面端启动
 
 桌面端基于 Electron。请先启动后端，否则实时翻译、TTS 和会议纪要 API 无法工作。
+
+Windows 11 桌面端可在中文播报期间继续识别系统原声。采集环境不支持隔离播报时，系统音频会在播报期间暂停送往识别以避免回声。
 
 ### 开发模式
 

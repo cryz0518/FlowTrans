@@ -166,7 +166,8 @@ export function App() {
     if (ttsEnabled) session.unlockTts();
     session.connect();
     const started = await capture.start(inputSource, (audio) => {
-      if (activeSessionIdRef.current !== sessionId || !shouldSendCapturedAudio(inputSource, ttsPlaybackActiveRef.current)) {
+      if (activeSessionIdRef.current !== sessionId ||
+          !shouldSendCapturedAudio(inputSource, ttsPlaybackActiveRef.current, audio.excludesOwnAudio)) {
         return;
       }
 

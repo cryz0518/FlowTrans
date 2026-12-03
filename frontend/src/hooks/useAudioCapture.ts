@@ -10,14 +10,22 @@ declare global {
 }
 
 type CaptureStatus = "idle" | "recording" | "error";
+type RestrictOwnAudio = { restrictOwnAudio?: boolean };
 
 export type PcmAudioChunk = {
   mimeType: string;
   payloadB64: string;
+  excludesOwnAudio: boolean;
+};
+
+type CaptureRequest = {
+  onChunk: (chunk: PcmAudioChunk) => void;
+  excludesOwnAudio: boolean;
 };
 
 const CHUNK_DURATION_MS = 160;
 const SCRIPT_PROCESSOR_SIZE = 4096;
+const DISPLAY_AUDIO: MediaTrackConstraints & RestrictOwnAudio = { restrictOwnAudio: true };
 
 export function useAudioCapture() {
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus>("idle");
@@ -26,39 +34,41 @@ export function useAudioCapture() {
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const captureRequestRef = useRef<{ onChunk: (chunk: PcmAudioChunk) => void } | null>(null);
+  const captureRequestRef = useRef<CaptureRequest | null>(null);
   const pendingSamplesRef = useRef<number[]>([]);
 
-  const flushPcm = (onChunk: (chunk: PcmAudioChunk) => void) => {
-    const samples = pendingSamplesRef.current;
-    if (samples.length === 0) {
-      return;
-    }
-
-    pendingSamplesRef.current = [];
+  const sendPcm = (samples: number[], request: CaptureRequest) => {
     const bytes = encodePcm16(Float32Array.from(samples));
-    onChunk({
+    request.onChunk({
       mimeType: PCM_MIME_TYPE,
       payloadB64: bytesToBase64(bytes),
+      excludesOwnAudio: request.excludesOwnAudio,
     });
   };
 
   const start = async (source: InputSource, onChunk: (chunk: PcmAudioChunk) => void) => {
-    const request = { onChunk };
+    const request = { onChunk, excludesOwnAudio: false };
+    // Browser-level exclusion can also remove the original audio from another browser tab.
+    const requestIsolation = source === "system" && window.flowtransDesktop !== undefined;
     captureRequestRef.current = request;
     try {
       setCaptureError(null);
       const stream =
         source === "system"
-          ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+          ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: requestIsolation ? DISPLAY_AUDIO : true })
           : await navigator.mediaDevices.getUserMedia({ audio: true });
       if (captureRequestRef.current !== request) {
         stream.getTracks().forEach((track) => track.stop());
         return false;
       }
       streamRef.current = stream;
-      if (stream.getAudioTracks().length === 0) {
+      const [audioTrack] = stream.getAudioTracks();
+      if (!audioTrack) {
         throw new Error(source === "system" ? "System audio capture returned no audio track" : "Microphone capture returned no audio track");
+      }
+      if (requestIsolation) {
+        const settings: MediaTrackSettings & RestrictOwnAudio = audioTrack.getSettings();
+        request.excludesOwnAudio = settings.restrictOwnAudio === true && settings.deviceId === "loopbackWithoutChrome";
       }
       const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextCtor) {
@@ -80,12 +90,7 @@ export function useAudioCapture() {
         pendingSamplesRef.current.push(...pcmSamples);
 
         while (pendingSamplesRef.current.length >= samplesPerChunk) {
-          const chunkSamples = pendingSamplesRef.current.splice(0, samplesPerChunk);
-          const bytes = encodePcm16(Float32Array.from(chunkSamples));
-          onChunk({
-            mimeType: PCM_MIME_TYPE,
-            payloadB64: bytesToBase64(bytes),
-          });
+          sendPcm(pendingSamplesRef.current.splice(0, samplesPerChunk), request);
         }
       };
 
@@ -120,7 +125,9 @@ export function useAudioCapture() {
     }
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
-    if (flush && request) flushPcm(request.onChunk);
+    if (flush && request && pendingSamplesRef.current.length) {
+      sendPcm(pendingSamplesRef.current, request);
+    }
     pendingSamplesRef.current = [];
     setCaptureError(null);
     void audioContext?.close();

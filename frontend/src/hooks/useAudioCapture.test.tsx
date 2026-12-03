@@ -14,7 +14,7 @@ class FakeSource {
   disconnect = vi.fn();
 }
 
-function installAudioMocks(sampleRate = 48000) {
+function installAudioMocks(sampleRate = 48000, restrictOwnAudio?: boolean) {
   const processor = new FakeProcessor();
   const source = new FakeSource();
   const close = vi.fn().mockResolvedValue(undefined);
@@ -32,7 +32,10 @@ function installAudioMocks(sampleRate = 48000) {
   );
   const stream = {
     getTracks: () => [{ stop: trackStop }],
-    getAudioTracks: () => [{ stop: trackStop }],
+    getAudioTracks: () => [{
+      stop: trackStop,
+      getSettings: () => ({ restrictOwnAudio, deviceId: restrictOwnAudio ? "loopbackWithoutChrome" : "loopback" }),
+    }],
   };
 
   vi.stubGlobal("navigator", {
@@ -86,7 +89,43 @@ describe("useAudioCapture", () => {
     expect(onChunk).toHaveBeenCalledWith({
       mimeType: "audio/pcm;rate=16000;channels=1",
       payloadB64: expect.any(String),
+      excludesOwnAudio: false,
     });
+    vi.unstubAllGlobals();
+  });
+
+  it("requests system playback exclusion and retains the actual track setting on the final chunk", async () => {
+    const { processor } = installAudioMocks(16000, true);
+    vi.stubGlobal("flowtransDesktop", {});
+    const onChunk = vi.fn();
+    const { result } = renderHook(() => useAudioCapture());
+    await act(async () => {
+      await result.current.start("system", onChunk);
+    });
+    expect(navigator.mediaDevices.getDisplayMedia).toHaveBeenCalledWith({
+      video: true,
+      audio: { restrictOwnAudio: true },
+    });
+
+    act(() => {
+      processor.onaudioprocess?.(makeAudioEvent(new Float32Array(2600)));
+      result.current.stop({ flush: true });
+    });
+    expect(onChunk).toHaveBeenCalledTimes(2);
+    expect(onChunk.mock.calls.every(([chunk]) => chunk.excludesOwnAudio)).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("preserves the web capture request for other audio playing in the same browser", async () => {
+    const { processor } = installAudioMocks(16000, true);
+    const onChunk = vi.fn();
+    const { result } = renderHook(() => useAudioCapture());
+    await act(async () => {
+      await result.current.start("system", onChunk);
+    });
+    expect(navigator.mediaDevices.getDisplayMedia).toHaveBeenCalledWith({ video: true, audio: true });
+    act(() => processor.onaudioprocess?.(makeAudioEvent(new Float32Array(2560))));
+    expect(onChunk).toHaveBeenCalledWith(expect.objectContaining({ excludesOwnAudio: false }));
     vi.unstubAllGlobals();
   });
 

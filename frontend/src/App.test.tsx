@@ -24,7 +24,7 @@ function createDesktopApiMock(overrides: Partial<FlowTransDesktopApi> = {}): Flo
   };
 }
 
-function installAudioMocks() {
+function installAudioMocks(restrictOwnAudio?: boolean) {
   const processor = {
     connect: vi.fn(),
     disconnect: vi.fn(),
@@ -33,7 +33,10 @@ function installAudioMocks() {
   const source = { connect: vi.fn(), disconnect: vi.fn() };
   const stream = {
     getTracks: () => [{ stop: vi.fn() }],
-    getAudioTracks: () => [{ stop: vi.fn() }],
+    getAudioTracks: () => [{
+      stop: vi.fn(),
+      getSettings: () => ({ restrictOwnAudio, deviceId: restrictOwnAudio ? "loopbackWithoutChrome" : "loopback" }),
+    }],
   };
 
   vi.stubGlobal(
@@ -97,8 +100,8 @@ describe("App", () => {
     expect(screen.queryByRole("slider", { name: "播报时系统音量" })).not.toBeInTheDocument();
   });
 
-  it("remembers Windows audio levels and ducks system audio only while speaking", async () => {
-    installAudioMocks();
+  it.each([true, false])("balances Windows playback and gates system PCM according to track isolation (%s)", async (isolated) => {
+    const processor = installAudioMocks(isolated);
     const sockets = installRealtimeMocks();
     vi.stubGlobal("fetch", vi.fn(async () => new Response(new Uint8Array([1]))));
     vi.stubGlobal("URL", class extends URL {
@@ -123,18 +126,31 @@ describe("App", () => {
     expect(screen.getByRole("slider", { name: "中文播报音量" })).toHaveValue("150");
     expect(screen.getByRole("slider", { name: "播报时系统音量" })).toHaveValue("40");
     await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "系统音频" }));
       fireEvent.click(screen.getByRole("checkbox", { name: "中文语音" }));
       fireEvent.click(screen.getByRole("button", { name: "开始" }));
     });
     expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, false);
+    const sendCapturedPcm = () => act(() => processor.onaudioprocess?.({
+      inputBuffer: { numberOfChannels: 1, getChannelData: () => new Float32Array(2560) },
+    } as unknown as AudioProcessingEvent));
+    sendCapturedPcm();
+    expect(sockets[0].send).toHaveBeenCalledTimes(1);
 
     await act(async () => sockets[0].receive({ type: "subtitle_events", events: [{
       session_id: "audio", event_id: "audio-1", event_type: "final", source_text: "Hello",
       translated_text: "你好", replaces_event_id: null, reason: null,
     }] }));
     expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, true);
+    sendCapturedPcm();
+    expect(sockets[0].send).toHaveBeenCalledTimes(isolated ? 2 : 1);
+
     await act(async () => player?.dispatchEvent(new Event("ended")));
     expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(40, false);
+    sendCapturedPcm();
+    expect(sockets[0].send.mock.calls.map(([data]) => JSON.parse(data).chunk_index)).toEqual(
+      isolated ? [0, 1, 2] : [0, 1],
+    );
 
     await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "中文语音" })));
     expect(setSystemPlaybackVolume).toHaveBeenLastCalledWith(100, false);
